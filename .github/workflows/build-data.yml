@@ -15,6 +15,9 @@ on:
       limit_mib:
         description: 区画ファイル 1 個の上限（MiB）。小さいほど最初に取り寄せる量が減り、ファイル数が増える（愛知 z14 で 20→名古屋を開くと 25.8 MB、8→9.8 MB）
         default: '8'
+      jartic_pref:
+        description: JARTIC 交通規制情報の都道府県（typeD_◯◯.zip の ◯◯）
+        default: 'aichi'
 
 permissions:
   contents: read
@@ -30,6 +33,7 @@ env:
   REGION: ${{ inputs.region }}
   MAXZOOM: ${{ inputs.maxzoom }}
   LIMIT_MIB: ${{ inputs.limit_mib }}
+  JARTIC_PREF: ${{ inputs.jartic_pref }}
 
 jobs:
   build:
@@ -93,6 +97,14 @@ jobs:
           NAME="$(basename "$REGION")"
           python pipeline/build_graph.py "data/osm/$NAME.osm.pbf" out/graph --bbox "$BBOX"
 
+      - name: JARTIC の交通規制を取り寄せる
+        run: python pipeline/fetch_jartic.py "$JARTIC_PREF" data/jartic
+
+      - name: 交通規制を道路網に照合する
+        run: |
+          python -u pipeline/jartic.py "data/jartic/typeD_$JARTIC_PREF.zip" out/graph out/alerts | grep -v '行（'
+          cp "data/jartic/typeD_$JARTIC_PREF.json" out/alerts/jartic_source.json
+
       - name: 結果をまとめる
         run: |
           python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
@@ -108,6 +120,12 @@ jobs:
           print('## 道路網')
           for k, v in g.items():
               print('- %s: %s' % (k, v))
+          a = json.load(open('out/alerts/manifest.json'))
+          src = json.load(open('out/alerts/jartic_source.json'))
+          print('## 交通規制（JARTIC %s・%s 公開）' % (src['targetMonth'], src['releaseDay']))
+          print('- 升 %d 個・%.1f MB' % (len(a['cells']), a['bytes'] / 1e6))
+          for k, v in a['counts'].items():
+              print('- %s: %d' % (k, v))
           EOF
           cat "$GITHUB_STEP_SUMMARY"
 
@@ -117,4 +135,5 @@ jobs:
           path: |
             out/tiles
             out/graph
+            out/alerts
           retention-days: 30

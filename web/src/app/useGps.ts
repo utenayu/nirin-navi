@@ -20,11 +20,34 @@ export type GpsState =
 // この速さより遅いときは、端末の向きの値（ぶれる）を進行方向に使わない。
 const MOVING_MPS = 1.5;
 
-export function useGps(): { state: GpsState; start: () => void } {
+// 模擬走行の 1 点（室内での確かめ用。?sim=1）
+export interface SimPoint {
+  lon: number;
+  lat: number;
+  heading: number | null;
+  speedKmh: number | null;
+}
+
+export function useGps(): { state: GpsState; start: () => void; startSim: (path: SimPoint[], stepMs?: number) => void } {
   const [state, setState] = useState<GpsState>({ kind: 'off' });
   const watchId = useRef<number | null>(null);
   const lastHeading = useRef<number | null>(null);
   const lastFix = useRef<Fix | undefined>(undefined);
+  const simTimer = useRef<number | null>(null);
+
+  const startSim = useCallback((path: SimPoint[], stepMs = 1000) => {
+    if (simTimer.current !== null || watchId.current !== null || path.length === 0) return;
+    let i = 0;
+    const tick = () => {
+      const p = path[Math.min(i, path.length - 1)];
+      i = i + 1 >= path.length + 3 ? 0 : i + 1; // 終点で 3 回止まってから最初に戻る
+      const fix: Fix = { lon: p.lon, lat: p.lat, accuracy: 5, speedKmh: p.speedKmh, heading: p.heading, time: Date.now() };
+      lastFix.current = fix;
+      setState({ kind: 'ok', fix });
+    };
+    tick();
+    simTimer.current = window.setInterval(tick, stepMs);
+  }, []);
 
   const start = useCallback(() => {
     if (watchId.current !== null) return;
@@ -68,9 +91,10 @@ export function useGps(): { state: GpsState; start: () => void } {
   useEffect(
     () => () => {
       if (watchId.current !== null) navigator.geolocation.clearWatch(watchId.current);
+      if (simTimer.current !== null) clearInterval(simTimer.current);
     },
     [],
   );
 
-  return { state, start };
+  return { state, start, startSim };
 }

@@ -5,6 +5,13 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { ShardStore, registerProtocol } from '../map/shards.ts';
 import { makeStyle } from '../map/style.ts';
+import { AlertStore } from '../alerts/store.ts';
+import { evaluate, type Evaluation } from '../alerts/engine.ts';
+import { Announcer } from '../alerts/announcer.ts';
+import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
+import { simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
+import { CLASS_RULES, type VehicleClass } from '../route/astar.ts';
+import { AlertSign, ALERT_TEXT, LimitSign } from './Signs.tsx';
 import { useGps, type Fix, type GpsState } from './useGps.ts';
 import { useWakeLock, type WakeState } from './useWakeLock.ts';
 
@@ -12,14 +19,19 @@ setWorkerUrl(workerUrl);
 
 const APP_BASE = new URL('.', location.href).href;
 const TILES_BASE = new URL('data/tiles/', APP_BASE).href;
+const ALERTS_BASE = new URL('data/alerts/', APP_BASE).href;
 const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
 const FOLLOW_ZOOM = 16;
+// 模擬走行（室内での確かめ用）: ?sim=1 は一時停止へ近づく、?sim=2 は制限速度の区間を制限より速く走る
+const SIM = new URLSearchParams(location.search).get('sim');
+const CLASS_KEY = 'nirin-navi:class';
+const CLASSES: VehicleClass[] = ['moped', 'small', 'moto'];
 
 type Orient = 'course' | 'north';
 
 declare global {
   interface Window {
-    __nv?: { map: MlMap; store: ShardStore };
+    __nv?: { map: MlMap; store: ShardStore; alerts?: AlertStore; evaluation?: Evaluation; spoken?: string[] };
   }
 }
 
@@ -30,7 +42,7 @@ function gpsLabel(s: GpsState): string {
     case 'waiting':
       return 'GPS を待っています';
     case 'ok':
-      return `GPS 受信中 ±${Math.round(s.fix.accuracy)}m`;
+      return SIM ? '模擬走行中' : `GPS 受信中 ±${Math.round(s.fix.accuracy)}m`;
     case 'denied':
       return '位置の使用が許可されていません';
     case 'error':
@@ -55,17 +67,49 @@ function fixOf(s: GpsState): Fix | undefined {
   return s.kind === 'ok' ? s.fix : s.kind === 'error' ? s.last : undefined;
 }
 
+function loadClass(): VehicleClass {
+  const v = localStorage.getItem(CLASS_KEY);
+  return v === 'moped' || v === 'small' || v === 'moto' ? v : 'moped';
+}
+
+function ClassPicker({ value, onPick }: { value: VehicleClass; onPick: (c: VehicleClass) => void }) {
+  return (
+    <div className="class-picker" role="radiogroup" aria-label="車両の区分">
+      {CLASSES.map((c) => (
+        <button
+          key={c}
+          type="button"
+          role="radio"
+          aria-checked={value === c}
+          className={`btn class-btn${value === c ? ' on' : ''}`}
+          onClick={() => onPick(c)}
+        >
+          {CLASS_RULES[c].label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function App() {
   const box = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
   const markerRef = useRef<Marker | null>(null);
   // 目標の拡大率。追従の動きがボタンの拡大を途中で打ち消さないように覚えておく。
   const zoomTarget = useRef<number | null>(null);
+  const announcer = useRef(new Announcer());
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [alertStore, setAlertStore] = useState<AlertStore | null>(null);
+  const [alertError, setAlertError] = useState<string | null>(null);
+  const [cellTick, setCellTick] = useState(0);
+  const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [started, setStarted] = useState(false);
   const [follow, setFollow] = useState(true);
   const [orient, setOrient] = useState<Orient>('course');
+  const [cls, setCls] = useState<VehicleClass>(loadClass);
+  const [picking, setPicking] = useState(false);
+  const [showCredit, setShowCredit] = useState(false);
   const gps = useGps();
   const wake = useWakeLock();
   const fix = fixOf(gps.state);
@@ -101,7 +145,7 @@ export function App() {
         m.on('error', (ev) => console.error('地図の誤り', ev.error));
         m.once('load', () => setReady(true));
         mapRef.current = m;
-        window.__nv = { map: m, store };
+        window.__nv = { ...window.__nv, map: m, store, spoken: spokenLog };
       } catch (err) {
         setLoadError(err instanceof Error ? err.message : String(err));
       }
@@ -111,6 +155,17 @@ export function App() {
       map?.remove();
       mapRef.current = null;
     };
+  }, []);
+
+  // 交通規制の目録を読む（1 回だけ）。
+  useEffect(() => {
+    AlertStore.open(ALERTS_BASE).then(
+      (s) => {
+        setAlertStore(s);
+        if (window.__nv) window.__nv.alerts = s;
+      },
+      (err) => setAlertError(err instanceof Error ? err.message : String(err)),
+    );
   }, []);
 
   // 自分の位置の印と、追従。
@@ -143,15 +198,55 @@ export function App() {
     });
   }, [fix, follow, orient, ready]);
 
-  const begin = () => {
+  // 交通規制の判定と音声。
+  useEffect(() => {
+    if (!alertStore || !fix || !started) return;
+    const { ready: cells, pending } = alertStore.around(fix.lon, fix.lat);
+    if (pending) void pending.then(() => setCellTick((t) => t + 1));
+    const ev = evaluate(
+      cells,
+      alertStore.rules,
+      { lon: fix.lon, lat: fix.lat, heading: fix.heading, speedKmh: fix.speedKmh },
+      CLASS_RULES[cls].mask,
+      new Date(),
+    );
+    setEvaluation(ev);
+    const speeches = announcer.current.update(ev, fix.speedKmh, Date.now());
+    for (const s of speeches) say(s.text, s.urgent);
+    if (window.__nv) window.__nv.evaluation = ev;
+  }, [alertStore, fix, started, cls, cellTick]);
+
+  const begin = async () => {
     setStarted(true);
-    gps.start();
+    unlockSpeech(`${CLASS_RULES[cls].label}で案内を始めます`);
     wake.enable();
     const map = mapRef.current;
     if (map && map.getZoom() < FOLLOW_ZOOM) {
       zoomTarget.current = FOLLOW_ZOOM;
       map.easeTo({ zoom: FOLLOW_ZOOM, duration: 500 });
     }
+    if (SIM && alertStore) {
+      // 名古屋駅のまわりの升がそろうのを待ってから道筋を作る
+      let a = alertStore.around(START[0], START[1]);
+      if (a.pending) {
+        await a.pending;
+        a = alertStore.around(START[0], START[1]);
+      }
+      gps.startSim(
+        SIM === '2'
+          ? simPathAlongSpeed(a.ready, alertStore.rules, CLASS_RULES[cls].mask, START[0], START[1])
+          : simPathToStop(a.ready, START[0], START[1]),
+      );
+    } else {
+      gps.start();
+    }
+  };
+
+  const pickClass = (c: VehicleClass) => {
+    setCls(c);
+    localStorage.setItem(CLASS_KEY, c);
+    setPicking(false);
+    if (started) say(`${CLASS_RULES[c].label}に切り替えました`, true);
   };
 
   const zoomBy = (d: number) => {
@@ -162,22 +257,49 @@ export function App() {
     map.easeTo({ zoom: z, duration: 250 });
   };
 
-  const wakeMsg = started ? wakeLabel(wake.state) : null;
+  const wakeMsg = started && !SIM ? wakeLabel(wake.state) : null;
   const speed = fix?.speedKmh;
+  const over = evaluation ? announcer.current.isOver(evaluation, speed ?? null) : false;
+  const top = evaluation?.alerts[0];
 
   return (
     <div className="app">
       <div ref={box} className="map" />
 
-      <div className="status" aria-live="polite">
-        <div className="speed" aria-label="速さ">
-          <span className="num">{speed === null || speed === undefined ? '--' : Math.round(speed)}</span>
-          <span className="unit">km/h</span>
+      <div className="status" aria-live="polite" hidden={!started && !loadError && !alertError}>
+        <div className="speed-row">
+          <div className={`speed${over ? ' over' : ''}`} aria-label="速さ">
+            <span className="num">{speed === null || speed === undefined ? '--' : Math.round(speed)}</span>
+            <span className="unit">km/h</span>
+          </div>
+          {started && evaluation?.limitKmh != null && (
+            <div className="limit" aria-label={`制限速度 ${evaluation.limitKmh} キロ`}>
+              <LimitSign kmh={evaluation.limitKmh} />
+            </div>
+          )}
         </div>
         <div className={`pill gps-${gps.state.kind}`}>{gpsLabel(gps.state)}</div>
+        {started && (
+          <button type="button" className="pill pill-btn" onClick={() => setPicking(true)}>
+            {CLASS_RULES[cls].label}
+          </button>
+        )}
         {wakeMsg && <div className="pill warn">{wakeMsg}</div>}
         {loadError && <div className="pill bad">{loadError}</div>}
+        {alertError && <div className="pill bad">{alertError}</div>}
       </div>
+
+      {started && top && (
+        <div className={`alert alert-${top.kind}`} role="alert">
+          <div className="alert-sign">
+            <AlertSign kind={top.kind} />
+          </div>
+          <div className="alert-text">
+            <div className="alert-label">{ALERT_TEXT[top.kind]}</div>
+            {top.dist > 0 && <div className="alert-dist">あと {Math.max(5, Math.round(top.dist / 5) * 5)} m</div>}
+          </div>
+        </div>
+      )}
 
       <div className="controls">
         <button type="button" className="btn" aria-label="拡大" onClick={() => zoomBy(1)}>
@@ -212,8 +334,43 @@ export function App() {
       {!started && (
         <div className="start">
           <p className="caution">走行中は画面を操作しないでください。案内は目安です。実際の標識と交通規制に従ってください。</p>
-          <button type="button" className="btn big accent" onClick={begin} disabled={!ready}>
-            {ready ? '走り始める' : '地図を読み込み中…'}
+          <ClassPicker value={cls} onPick={pickClass} />
+          <button type="button" className="btn big accent" onClick={() => void begin()} disabled={!ready}>
+            {ready ? (SIM ? '模擬走行を始める' : '走り始める') : '地図を読み込み中…'}
+          </button>
+        </div>
+      )}
+
+      {picking && (
+        <div className="sheet" role="dialog" aria-label="車両の区分を選ぶ">
+          <p className="sheet-title">車両の区分</p>
+          <ClassPicker value={cls} onPick={pickClass} />
+          <button type="button" className="btn big" onClick={() => setPicking(false)}>
+            閉じる
+          </button>
+        </div>
+      )}
+
+      {showCredit && (
+        <div className="sheet credit-sheet" role="dialog" aria-label="出典">
+          <p className="sheet-title">出典</p>
+          <ul>
+            <li>
+              地図・道路: © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>（ODbL）
+            </li>
+            <li>
+              交通規制: 出典：「交通規制情報」（公益財団法人日本道路交通情報センター）（
+              <a href="https://www.jartic.or.jp/service/opendata/">https://www.jartic.or.jp/service/opendata/</a>
+              ）を加工して作成
+              {alertStore && <>（{alertStore.manifest.source.jartic}）</>}
+            </li>
+            <li>
+              地図の作成: <a href="https://protomaps.com">Protomaps</a>・Planetiler。字体 Noto Sans（SIL OFL）
+            </li>
+          </ul>
+          <p className="note">交通規制は実際と違うことがあります。必ず実際の標識・標示に従ってください。</p>
+          <button type="button" className="btn big" onClick={() => setShowCredit(false)}>
+            閉じる
           </button>
         </div>
       )}
@@ -223,9 +380,11 @@ export function App() {
           © OpenStreetMap contributors
         </a>
         <span className="sep">／</span>
-        <a href="https://protomaps.com" target="_blank" rel="noopener">
-          Protomaps
-        </a>
+        <span>JARTIC加工</span>
+        <span className="sep">／</span>
+        <button type="button" className="credit-more" onClick={() => setShowCredit(true)}>
+          出典
+        </button>
       </footer>
     </div>
   );
