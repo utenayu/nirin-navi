@@ -1,0 +1,112 @@
+name: 地図と道路網を作る
+
+on:
+  workflow_dispatch:
+    inputs:
+      bbox:
+        description: 範囲（西,南,東,北）。既定は愛知県をおおう四角
+        default: '136.67,34.57,137.84,35.43'
+      region:
+        description: Geofabrik の地方（asia/japan/…）
+        default: 'asia/japan/chubu'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # -eo pipefail が付く（tail に通しても失敗を見落とさない）
+
+env:
+  # Protomaps basemaps の版を固定する（2026-09-11 の main。Planetiler 0.10.2）
+  BASEMAPS_SHA: 42ffaaa4a85a41bfcb23e43cc0f5b492a5eca123
+  BBOX: ${{ inputs.bbox }}
+  REGION: ${{ inputs.region }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: '.github/workflows/build-data.yml'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pipeline/requirements.txt
+
+      - name: 実行機の大きさを記録する
+        run: |
+          nproc; free -g; df -h "$GITHUB_WORKSPACE" | tail -1
+
+      - name: Python の部品を入れて試験を走らせる
+        run: |
+          pip install -r pipeline/requirements.txt
+          python -m unittest discover -s tests -v
+
+      - name: OSM を取り寄せる
+        run: bash pipeline/fetch_osm.sh "$REGION" data/osm
+
+      - name: Protomaps basemaps を組み立てる
+        run: |
+          git clone --filter=blob:none https://github.com/protomaps/basemaps data/basemaps
+          git -C data/basemaps checkout "$BASEMAPS_SHA"
+          cd data/basemaps/tiles
+          mvn -q -B -DskipTests clean package
+          ls -l target/*-with-deps.jar
+
+      - name: 地図（PMTiles）を作る
+        run: |
+          NAME="$(basename "$REGION")"
+          mkdir -p data/basemaps/tiles/data/sources out
+          cp "data/osm/$NAME.osm.pbf" "data/basemaps/tiles/data/sources/$NAME.osm.pbf"
+          MEM_G="$(free -g | awk '/^Mem:/{print $2}')"
+          HEAP_G=$(( MEM_G * 6 / 10 ))
+          cd data/basemaps/tiles
+          start=$(date +%s)
+          java -Xmx${HEAP_G}g -jar target/*-with-deps.jar --area="$NAME" --bounds="$BBOX" \
+            --download --output="$GITHUB_WORKSPACE/out/area.pmtiles" 2>&1 | tail -80
+          echo "地図の作成 $(( $(date +%s) - start )) 秒"
+          ls -l "$GITHUB_WORKSPACE/out/area.pmtiles"
+
+      - name: 地図を区画ファイルに分ける
+        run: python pipeline/split_pmtiles.py out/area.pmtiles out/tiles --limit-mib 20 --base-max 9
+
+      - name: 道路網を作る
+        run: |
+          NAME="$(basename "$REGION")"
+          python pipeline/build_graph.py "data/osm/$NAME.osm.pbf" out/graph --bbox "$BBOX"
+
+      - name: 結果をまとめる
+        run: |
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          m = json.load(open('out/tiles/manifest.json'))
+          g = json.load(open('out/graph/graph.json'))
+          sizes = sorted((s['bytes'] for s in m['shards'].values()), reverse=True)
+          print('## 地図（区画ファイル）')
+          print('- 元の PMTiles: %.1f MiB' % (os.path.getsize('out/area.pmtiles') / 2**20))
+          print('- base: %.2f MiB / 区画 %d 個 / 分けた区画 %d' % (m['base_bytes'] / 2**20, len(sizes), len(m['split'])))
+          print('- 区画の大きさ: 最大 %.2f / 中央 %.2f / 合計 %.1f MiB' % (
+              sizes[0] / 2**20, sizes[len(sizes) // 2] / 2**20, sum(sizes) / 2**20))
+          print('## 道路網')
+          for k, v in g.items():
+              print('- %s: %s' % (k, v))
+          EOF
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: data-${{ github.run_number }}
+          path: |
+            out/tiles
+            out/graph
+          retention-days: 30

@@ -1,0 +1,22 @@
+# 取り寄せたデータ・作ったデータ（大きい。Actions と手元で作り直す）
+data/
+out/
+*.osm.pbf
+*.pmtiles
+*.zip
+*.part
+graph.bin
+graph.bin.gz
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+dist/
+.wrangler/
+
+# macOS
+.DS_Store

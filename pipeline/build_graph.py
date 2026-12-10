@@ -1,0 +1,240 @@
+# -*- coding: utf-8 -*-
+"""OSM の .osm.pbf から、端末の中で経路探索する道路網（graph.bin.gz）を作る。段階 0 の版（v0）。
+
+v0 で入れていないもの（後の段階で足す）: 曲がる向きの規制（OSM の turn restriction・JARTIC の指定方向外）、
+JARTIC の規制（時間帯の通行止め・最高速度）、一方通行の除外（oneway:moped など）。
+通れる区分の決め方（access_bits）は仮。日本の OSM での motorcycle / moped の使い分けは段階 3 で確かめる。
+
+使い方: python pipeline/build_graph.py 入力.osm.pbf 出力フォルダ --bbox 西,南,東,北 [--tmp 作業用フォルダ]
+出力: graph.bin.gz（gzip -9）、graph.json（件数・大きさ）
+"""
+import argparse
+import gzip
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from array import array
+
+import numpy as np
+import osmium
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from graph_format import (CLASS_SHIFT, F_MOPED, F_MOTO, F_MOTORWAY, F_REVERSED, F_ROUNDABOUT,  # noqa: E402
+                          F_SMALL, F_TOLL, HIGHWAY_CLASS, write_graph)
+
+# 道路の種類ごとの既定の速さ（km/h、標識の無い所の目安）
+DEFAULT_SPEED = {
+    'motorway': 80, 'motorway_link': 40, 'trunk': 50, 'trunk_link': 40, 'primary': 50, 'primary_link': 40,
+    'secondary': 40, 'secondary_link': 30, 'tertiary': 40, 'tertiary_link': 30, 'unclassified': 30,
+    'residential': 30, 'living_street': 15, 'road': 30, 'service': 15,
+}
+SKIP_SERVICE = {'parking_aisle', 'driveway', 'drive-through', 'emergency_access'}
+YES = {'yes', 'designated', 'permissive', 'destination'}
+NO = {'no', 'private', 'agricultural', 'forestry', 'delivery'}
+R_EARTH = 6371008.8
+
+
+def access_bits(tags, hw):
+    """区分ごとに通れるか（F_MOPED / F_SMALL / F_MOTO の組み合わせ）。仮の規則。"""
+    if hw == 'service' and tags.get('service') in SKIP_SERVICE:
+        return 0
+    # 高速道路・自動車専用道路は 125cc 以下が通れない（道路交通法）
+    restricted = hw in ('motorway', 'motorway_link') or tags.get('motorroad') == 'yes'
+    bits = F_MOTO if restricted else (F_MOPED | F_SMALL | F_MOTO)
+    mv = tags.get('motor_vehicle', tags.get('vehicle'))
+    if tags.get('access') in NO or mv in NO:
+        bits = 0
+    mc = tags.get('motorcycle')
+    if mc in YES:
+        bits |= F_MOTO if restricted else (F_SMALL | F_MOTO)
+    elif mc in NO:
+        bits &= ~(F_SMALL | F_MOTO)
+    mp = tags.get('moped')
+    if mp in YES and not restricted:
+        bits |= F_MOPED
+    elif mp in NO:
+        bits &= ~F_MOPED
+    return bits
+
+
+def oneway_of(tags, hw):
+    v = tags.get('oneway')
+    if v in ('yes', 'true', '1'):
+        return 1
+    if v in ('-1', 'reverse'):
+        return -1
+    if v == 'no':
+        return 0
+    if tags.get('junction') in ('roundabout', 'circular') or hw in ('motorway', 'motorway_link'):
+        return 1
+    return 0
+
+
+def speed_of(tags, hw):
+    v = tags.get('maxspeed', '')
+    digits = ''.join(ch for ch in v.split(' ')[0] if ch.isdigit())
+    if digits and 5 <= int(digits) <= 120 and 'mph' not in v:
+        return int(digits)
+    return DEFAULT_SPEED[hw]
+
+
+def collect(pbf, bbox, tmp):
+    """道路の way を読み、点の並びと属性を配列に集める。"""
+    w, s, e, n = bbox
+    refs = array('q')
+    lons = array('i')
+    lats = array('i')
+    offs = array('q', [0])
+    flags = array('H')
+    oneway = array('b')
+    speed = array('B')
+    fp = (osmium.FileProcessor(pbf)
+          .with_locations('sparse_file_array,%s' % os.path.join(tmp, 'nodes.idx'))
+          .with_filter(osmium.filter.KeyFilter('highway')))
+    for o in fp:
+        if not o.is_way():
+            continue
+        tags = o.tags
+        hw = tags.get('highway')
+        if hw not in HIGHWAY_CLASS:
+            continue
+        bits = access_bits(tags, hw)
+        if not bits:
+            continue
+        ids, xs, ys = [], [], []
+        hit = False
+        ok = True
+        for nd in o.nodes:
+            loc = nd.location
+            if not loc.valid():
+                ok = False
+                break
+            x, y = loc.lon, loc.lat
+            ids.append(nd.ref)
+            xs.append(int(round(x * 1e7)))
+            ys.append(int(round(y * 1e7)))
+            if not hit and w <= x <= e and s <= y <= n:
+                hit = True
+        if not ok or not hit or len(ids) < 2:
+            continue
+        f = bits | (HIGHWAY_CLASS[hw] << CLASS_SHIFT)
+        if hw in ('motorway', 'motorway_link') or tags.get('motorroad') == 'yes':
+            f |= F_MOTORWAY
+        if tags.get('toll') == 'yes':
+            f |= F_TOLL
+        if tags.get('junction') in ('roundabout', 'circular'):
+            f |= F_ROUNDABOUT
+        refs.extend(ids)
+        lons.extend(xs)
+        lats.extend(ys)
+        offs.append(len(refs))
+        flags.append(f)
+        oneway.append(oneway_of(tags, hw))
+        speed.append(speed_of(tags, hw))
+    return (np.frombuffer(refs, np.int64), np.frombuffer(lons, np.int32), np.frombuffer(lats, np.int32),
+            np.frombuffer(offs, np.int64), np.frombuffer(flags, np.uint16), np.frombuffer(oneway, np.int8),
+            np.frombuffer(speed, np.uint8))
+
+
+def build(refs, lons, lats, offs, wflags, woneway, wspeed):
+    """集めた way から、交差点を節点とする有向の道路網を作る。"""
+    nways = len(offs) - 1
+    uniq, first, inv, cnt = np.unique(refs, return_index=True, return_inverse=True, return_counts=True)
+    is_node = cnt >= 2
+    is_node[inv[offs[:-1]]] = True          # way の始点
+    is_node[inv[offs[1:] - 1]] = True       # way の終点
+    node_index = np.cumsum(is_node) - 1     # uniq の番号 → 節点の番号
+    flag = is_node[inv]                     # 各点が節点か
+
+    # 隣り合う点の距離（同じ way の中だけ意味がある）
+    lon_r = np.radians(lons / 1e7)
+    lat_r = np.radians(lats / 1e7)
+    dx = np.diff(lon_r) * np.cos((lat_r[1:] + lat_r[:-1]) / 2)
+    dy = np.diff(lat_r)
+    d = np.sqrt(dx * dx + dy * dy) * R_EARTH
+    cs = np.concatenate([[0.0], np.cumsum(d)])
+
+    gp = np.nonzero(flag)[0]                              # 節点のある位置
+    way_of = np.searchsorted(offs, gp, side='right') - 1  # その位置の way
+    same = way_of[:-1] == way_of[1:]
+    seg_first = gp[:-1][same]
+    seg_last = gp[1:][same]
+    seg_way = way_of[:-1][same]
+    seg_len = cs[seg_last] - cs[seg_first]
+    u = node_index[inv[seg_first]]
+    v = node_index[inv[seg_last]]
+
+    ow = woneway[seg_way]
+    fwd = (ow >= 0) & (u != v)
+    bwd = (ow <= 0) & (u != v)
+    sid = np.arange(len(seg_first), dtype=np.int64)
+    e_from = np.concatenate([u[fwd], v[bwd]])
+    e_to = np.concatenate([v[fwd], u[bwd]])
+    e_seg = np.concatenate([sid[fwd], sid[bwd]])
+    e_flags = np.concatenate([wflags[seg_way[fwd]], wflags[seg_way[bwd]] | F_REVERSED]).astype(np.uint16)
+    e_speed = np.concatenate([wspeed[seg_way[fwd]], wspeed[seg_way[bwd]]])
+    e_len = np.round(np.concatenate([seg_len[fwd], seg_len[bwd]]) * 10).astype(np.uint32)
+
+    order = np.argsort(e_from, kind='stable')
+    nnodes = int(is_node.sum())
+    csr = np.zeros(nnodes + 1, dtype=np.uint32)
+    csr[1:] = np.cumsum(np.bincount(e_from, minlength=nnodes))
+
+    node_pos = first[is_node]               # 各節点の座標を取る位置
+    arrays = {
+        'node_lon': lons[node_pos], 'node_lat': lats[node_pos],
+        'csr_offset': csr,
+        'edge_to': e_to[order].astype(np.uint32), 'edge_len_dm': e_len[order],
+        'edge_flags': e_flags[order], 'edge_speed': e_speed[order].astype(np.uint8),
+        'edge_seg': e_seg[order].astype(np.uint32),
+        'seg_first': seg_first.astype(np.uint32), 'seg_last': seg_last.astype(np.uint32),
+        'shape_lon': lons, 'shape_lat': lats,
+    }
+    stats = {'ways': int(nways), 'points': int(len(refs)), 'nodes': nnodes,
+             'segments': int(len(seg_first)), 'edges': int(len(e_to))}
+    return arrays, stats
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('pbf')
+    ap.add_argument('out')
+    ap.add_argument('--bbox', required=True, help='西,南,東,北（度）')
+    ap.add_argument('--tmp', default=None)
+    a = ap.parse_args(argv)
+    bbox = [float(v) for v in a.bbox.split(',')]
+    os.makedirs(a.out, exist_ok=True)
+    tmp = a.tmp or tempfile.mkdtemp(prefix='graph_')
+    t0 = time.time()
+    try:
+        cols = collect(a.pbf, bbox, tmp)
+    finally:
+        idx = os.path.join(tmp, 'nodes.idx')
+        if os.path.exists(idx):
+            os.remove(idx)
+        if a.tmp is None:
+            shutil.rmtree(tmp, ignore_errors=True)
+    t1 = time.time()
+    arrays, stats = build(*cols)
+    raw = os.path.join(a.out, 'graph.bin')
+    write_graph(raw, arrays, {'bbox': bbox, 'built': time.strftime('%Y-%m-%dT%H:%M:%S%z'), **stats})
+    with open(raw, 'rb') as fi, gzip.open(raw + '.gz', 'wb', compresslevel=9) as fo:
+        shutil.copyfileobj(fi, fo)
+    stats['bytes_raw'] = os.path.getsize(raw)
+    stats['bytes_gz'] = os.path.getsize(raw + '.gz')
+    os.remove(raw)
+    stats['sec_read'] = round(t1 - t0, 1)
+    stats['sec_build'] = round(time.time() - t1, 1)
+    with open(os.path.join(a.out, 'graph.json'), 'w') as f:
+        json.dump(stats, f, ensure_ascii=False, indent=1)
+    print('道路網: way %(ways)d / 点 %(points)d / 節点 %(nodes)d / 区間 %(segments)d / 有向 %(edges)d' % stats)
+    print('大きさ: 圧縮前 %.1f MB / gzip %.1f MB（読み %.0f 秒・組み立て %.0f 秒）'
+          % (stats['bytes_raw'] / 1e6, stats['bytes_gz'] / 1e6, stats['sec_read'], stats['sec_build']))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
