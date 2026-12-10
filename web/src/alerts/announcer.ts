@@ -18,6 +18,11 @@ export const PHRASE: Record<AlertKind, string> = {
 };
 
 const REPEAT_MS: Partial<Record<AlertKind, number>> = { wrongway: 8000, closed: 20000 };
+// 逆走・通行止めは「今その道にいる」状態なので、名前（区間・線）でなく種類で数える。
+// 一方通行は区間ごとに名前が変わり、道路網が用意できると線の判定（ow:）から区間の判定（seg:）に移るため、
+// 名前で数えると同じ逆走を続けて何度も話していた（2026-12-10 の模擬走行）。警告の無い回から 3 秒たてば新しく話す
+// （GPS の更新が遅れて間が空いただけでは言い直さない）。
+const STATE_GAP_MS = 3000;
 const FORGET_MS = 60000; // 見えなくなって 1 分たてば、次に近づいたときにまた話す
 const LIMIT_STABLE_MS = 3000;
 const OVER_KMH = 5;
@@ -26,6 +31,7 @@ const OVER_REPEAT_MS = 20000;
 
 export class Announcer {
   private readonly spoken = new Map<string, { at: number; seen: number }>();
+  private readonly states = new Map<AlertKind, { at: number; seen: number; gone: number | null }>();
   private limitCandidate: number | null = null;
   private limitSince = 0;
   private announcedLimit: number | null = null;
@@ -35,20 +41,27 @@ export class Announcer {
   update(ev: Evaluation, speedKmh: number | null, now: number): Speech[] {
     const out: Speech[] = [];
     for (const a of ev.alerts) {
-      const s = this.spoken.get(a.id);
       const repeat = REPEAT_MS[a.kind];
-      if (!s) {
-        out.push({ text: PHRASE[a.kind], urgent: a.kind === 'wrongway' || a.kind === 'closed' });
-        this.spoken.set(a.id, { at: now, seen: now });
-      } else {
-        s.seen = now;
-        if (repeat && now - s.at >= repeat) {
+      if (repeat) {
+        const st = this.states.get(a.kind);
+        if (st && st.seen === now) continue; // 同じ回に同じ種類が 2 つ
+        if (!st || (st.gone !== null && now - st.gone > STATE_GAP_MS) || now - st.at >= repeat) {
           out.push({ text: PHRASE[a.kind], urgent: true });
-          s.at = now;
+          this.states.set(a.kind, { at: now, seen: now, gone: null });
+        } else {
+          st.seen = now;
+          st.gone = null;
         }
+        continue;
       }
+      const s = this.spoken.get(a.id);
+      if (!s) {
+        out.push({ text: PHRASE[a.kind], urgent: false });
+        this.spoken.set(a.id, { at: now, seen: now });
+      } else s.seen = now;
     }
     for (const [id, s] of this.spoken) if (now - s.seen > FORGET_MS) this.spoken.delete(id);
+    for (const st of this.states.values()) if (st.seen !== now && st.gone === null) st.gone = now;
 
     // 制限速度が変わったら、3 秒そのままなら知らせる
     if (ev.limitKmh !== this.limitCandidate) {

@@ -1183,6 +1183,7 @@ export function App({ data }: { data: DataChoice }) {
               設定
             </button>
           </div>
+          <div className="go-row">
           {plan && alts.length > 1 && (
             <div className="alt-list" role="radiogroup" aria-label="経路の選択">
               {alts.map((a, i) => {
@@ -1193,7 +1194,7 @@ export function App({ data }: { data: DataChoice }) {
                     <span className="alt-time">{formatDuration(a.seconds)}</span>
                     <span className="alt-sub">
                       {formatDistance(a.meters)}
-                      {i === 0 ? '・おすすめ' : diff > 0 ? `・+${diff}分` : ''}
+                      <span className="alt-note">{i === 0 ? '・おすすめ' : diff > 0 ? `・+${diff}分` : ''}</span>
                     </span>
                   </button>
                 );
@@ -1203,6 +1204,7 @@ export function App({ data }: { data: DataChoice }) {
           <button type="button" className="btn big accent" onClick={() => void begin()} disabled={!ready || (SIM === '3' && !plan)}>
             {!ready ? '地図を読み込み中…' : SIM === '3' && !plan ? '経路を探しています…' : SIM ? '模擬走行を始める' : '走り始める'}
           </button>
+          </div>
         </div>
       )}
 

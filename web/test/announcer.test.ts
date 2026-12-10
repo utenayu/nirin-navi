@@ -30,6 +30,24 @@ test('逆走は 8 秒おきにくり返し、急ぎで話す', () => {
   assert.deepEqual(texts(a.update(ev(null, ['w', 'wrongway']), 20, 8000)), [PHRASE.wrongway]);
 });
 
+test('逆走は名前が変わっても続いている間は 8 秒おき（線→区間の切り替わり・区間ごとの名前）', () => {
+  const a = new Announcer();
+  assert.deepEqual(texts(a.update(ev(null, ['ow:1,2', 'wrongway']), 20, 0)), [PHRASE.wrongway]);
+  assert.deepEqual(texts(a.update(ev(null, ['seg:35776', 'wrongway']), 20, 1000)), [], '道路網が用意できて区間の判定に移った');
+  assert.deepEqual(texts(a.update(ev(null, ['seg:35777', 'wrongway']), 20, 2000)), [], '次の区間');
+  assert.deepEqual(texts(a.update(ev(null, ['seg:35776', 'wrongway'], ['ow:1,2', 'wrongway']), 20, 3000)), [], '同じ回に 2 つ');
+  a.update(ev(null), 20, 4000); // 1 回だけ途切れても続きとみなす
+  assert.deepEqual(texts(a.update(ev(null, ['seg:35778', 'wrongway']), 20, 5000)), []);
+  assert.deepEqual(texts(a.update(ev(null, ['seg:35779', 'wrongway']), 20, 8000)), [PHRASE.wrongway], '8 秒たてば言い直す');
+  a.update(ev(null), 20, 9000);
+  assert.deepEqual(texts(a.update(ev(null, ['seg:9', 'wrongway']), 20, 12500)), [PHRASE.wrongway], '3 秒以上途切れたら新しい逆走');
+  assert.deepEqual(
+    a.update(ev(null, ['seg:9', 'wrongway'], ['cl:1,2', 'closed']), 20, 13000),
+    [{ text: PHRASE.closed, urgent: true }],
+    '通行止めは逆走と別に数える',
+  );
+});
+
 test('制限速度は 3 秒そのままなら知らせ、同じ値はくり返さない', () => {
   const a = new Announcer();
   assert.deepEqual(texts(a.update(ev(40), 30, 0)), []);

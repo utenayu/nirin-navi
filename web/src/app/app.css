@@ -590,7 +590,14 @@ body,
   padding: 6px 16px;
 }
 
-/* 出発前に選べる経路 */
+/* 出発前に選べる経路と「走り始める」（縦向きは縦に積む。横向きは 1 行に並べる） */
+.go-row {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
 .alt-list {
   display: flex;
   gap: 6px;
@@ -743,11 +750,11 @@ body,
     line-height: 1.3;
   }
   .btn.class-btn {
-    min-height: 48px;
+    min-height: 42px;
   }
   .btn.dest-btn,
   .dest-row .btn.small-text {
-    min-height: 52px;
+    min-height: 48px;
   }
   .dest-label {
     font-size: 16px;
@@ -780,8 +787,47 @@ body,
     right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
     min-height: 52px;
   }
+  /* 経路の候補があると帯が縦いっぱいになっていたので、候補と「走り始める」を 1 行に並べ、中身を詰める */
+  .start {
+    width: 60%;
+  }
+  .go-row {
+    flex-direction: row;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .alt-list {
+    flex: 1;
+    gap: 4px;
+  }
   .alt-btn {
-    min-height: 46px;
+    min-height: 54px;
+    padding: 2px 3px;
+    border-width: 2px;
+  }
+  .alt-btn.on {
+    outline-width: 2px;
+  }
+  .alt-time {
+    font-size: 16px;
+    white-space: nowrap;
+  }
+  .alt-sub {
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .alt-note {
+    display: none;
+  }
+  .go-row .btn.big {
+    flex: 1;
+    min-height: 54px;
+    font-size: 22px;
+  }
+  .alt-list + .btn.big {
+    flex: none;
+    width: auto;
+    padding: 4px 12px;
   }
   .guide-main {
     font-size: 22px;
