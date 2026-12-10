@@ -192,6 +192,18 @@ class Towns:
         return out
 
 
+def city_of(T, text):
+    """字が市区町村の名前そのものならその市区町村（「幸田地内」→ 額田郡幸田町 のように町・市・村を足しても見る）。"""
+    c, rest = T.split_city(text)
+    if c and not rest:
+        return c
+    for suf in ('町', '市', '村'):
+        c, rest = T.split_city(text + suf)
+        if c and not rest:
+            return c
+    return None
+
+
 def dist_m(ax, ay, bx, by):
     k = math.cos(math.radians((ay + by) / 2))
     return math.hypot((ax - bx) * k, ay - by) * 111195.0
@@ -360,14 +372,7 @@ def build(pbf, towns_path, bbox, log=print):
 
     # 行ごとの対象: 町の円・市区町村
     def resolve_city(text):
-        c, rest = T.split_city(text)
-        if c and not rest:
-            return c
-        for suf in ('町', '市', '村'):   # 「幸田地内」→ 額田郡幸田町
-            c, rest = T.split_city(text + suf)
-            if c and not rest:
-                return c
-        return None
+        return city_of(T, text)
 
     items = []
     for r in shishin:
