@@ -9,6 +9,9 @@ on:
       region:
         description: Geofabrik の地方（asia/japan/…）
         default: 'asia/japan/chubu'
+      maxzoom:
+        description: 地図のいちばん細かいズーム（Protomaps の既定は 15）
+        default: '15'
 
 permissions:
   contents: read
@@ -22,6 +25,7 @@ env:
   BASEMAPS_SHA: 42ffaaa4a85a41bfcb23e43cc0f5b492a5eca123
   BBOX: ${{ inputs.bbox }}
   REGION: ${{ inputs.region }}
+  MAXZOOM: ${{ inputs.maxzoom }}
 
 jobs:
   build:
@@ -72,7 +76,7 @@ jobs:
           HEAP_G=$(( MEM_G * 6 / 10 ))
           cd data/basemaps/tiles
           start=$(date +%s)
-          java -Xmx${HEAP_G}g -jar target/*-with-deps.jar --area="$NAME" --bounds="$BBOX" \
+          java -Xmx${HEAP_G}g -jar target/*-with-deps.jar --area="$NAME" --bounds="$BBOX" --maxzoom="$MAXZOOM" \
             --download --output="$GITHUB_WORKSPACE/out/area.pmtiles" 2>&1 | tail -80
           echo "地図の作成 $(( $(date +%s) - start )) 秒"
           ls -l "$GITHUB_WORKSPACE/out/area.pmtiles"
@@ -93,7 +97,7 @@ jobs:
           g = json.load(open('out/graph/graph.json'))
           sizes = sorted((s['bytes'] for s in m['shards'].values()), reverse=True)
           print('## 地図（区画ファイル）')
-          print('- 元の PMTiles: %.1f MiB' % (os.path.getsize('out/area.pmtiles') / 2**20))
+          print('- 元の PMTiles: %.1f MiB（maxzoom %s）' % (os.path.getsize('out/area.pmtiles') / 2**20, os.environ['MAXZOOM']))
           print('- base: %.2f MiB / 区画 %d 個 / 分けた区画 %d' % (m['base_bytes'] / 2**20, len(sizes), len(m['split'])))
           print('- 区画の大きさ: 最大 %.2f / 中央 %.2f / 合計 %.1f MiB' % (
               sizes[0] / 2**20, sizes[len(sizes) // 2] / 2**20, sum(sizes) / 2**20))
