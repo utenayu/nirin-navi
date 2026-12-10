@@ -18,7 +18,12 @@ export interface Maneuver {
   name?: string; // インター・JCT の名前（○○IC）
   road?: string; // 入る道の名前（東名高速道路）
   dest?: string; // 方面
+  // 寄る車線（右折は右・左折は左の車線。道路交通法 34 条）: multi＝片側 2 車線以上、shinpou＝手前に進行方向別の車線
+  lane?: 'multi' | 'shinpou';
 }
+
+/** 交差点への入り方ごとの車線の印（pipeline/jartic.py の lanes.json）。節点の番号 → [入り方の向き, 印]。印 1＝片側 2 車線以上、2＝進行方向別 */
+export type LaneIndex = Map<number, [number, number][]>;
 
 /** 二段階右折の交差点（pipeline/jartic.py の twostep.json）。節点の番号 → 入り方の向き。 */
 export interface TwoStepIndex {
@@ -149,7 +154,14 @@ function highwayAt(g: Graph, plan: Plan, k: number, mw?: MotorwayIndex | null): 
   return null;
 }
 
-export function maneuvers(g: Graph, plan: Plan, cls: VehicleClass, ts?: TwoStepIndex, mw?: MotorwayIndex | null): Maneuver[] {
+export function maneuvers(
+  g: Graph,
+  plan: Plan,
+  cls: VehicleClass,
+  ts?: TwoStepIndex,
+  mw?: MotorwayIndex | null,
+  lanes?: LaneIndex | null,
+): Maneuver[] {
   const { coords, nodeAt } = plan;
   const nodes = plan.result.nodes;
   const cum = cumulative(coords);
@@ -187,6 +199,14 @@ export function maneuvers(g: Graph, plan: Plan, cls: VehicleClass, ts?: TwoStepI
       if (near(ts.sure.get(v))) m.twostep = 'sure';
       else if (near(ts.maybe.get(v))) m.twostep = 'maybe';
     }
+    // 寄る車線。原付一種の二段階右折（かもしれないも）は左端のまま曲がるので言わない（34 条 5 項・35 条 1 項）。
+    // 原付一種で二段階右折の表が無いときは、右折では言わない
+    if (lanes && !hw && !m.twostep && (kind === 'left' || (kind === 'right' && (cls !== 'moped' || ts)))) {
+      let f = 0;
+      for (const [b, fl] of lanes.get(v) ?? []) if (Math.abs(turnAngle(b, inB)) <= 40) f |= fl;
+      if (f & 2) m.lane = 'shinpou';
+      else if (f & 1) m.lane = 'multi';
+    }
     // 前の曲がる地点から MERGE_M 以内（中央分離帯のある道を横切るなど）は 1 つにまとめ、向きを測り直す
     const prev = out[out.length - 1];
     if (prev && at - prev.at < MERGE_M) {
@@ -202,6 +222,8 @@ export function maneuvers(g: Graph, plan: Plan, cls: VehicleClass, ts?: TwoStepI
         prev.kind = k2;
         prev.twostep = k2 === 'right' || k2 === 'slightRight' ? (prev.twostep ?? m.twostep) : undefined;
         if (!prev.twostep) delete prev.twostep;
+        // 寄る車線は最初の交差点の入り方のもの。曲がり方が変わって左・右でなくなった・二段階右折になったら言わない
+        if (prev.lane && ((k2 !== 'right' && k2 !== 'left') || prev.twostep)) delete prev.lane;
       }
       continue;
     }
@@ -260,6 +282,13 @@ export function turnPhrase(m: Maneuver, signal: number | null = null): string {
   if (m.twostep === 'sure') return `${pre}${TURN_WORD[m.kind]}、二段階右折です`;
   if (m.twostep === 'maybe') return `${pre}${TURN_WORD[m.kind]}です。二段階右折の標識に注意してください`;
   return `${pre}${TURN_WORD[m.kind]}です`;
+}
+
+/** 寄る車線の一言（先の予告の後ろに付ける）。「。右の車線へ」「。進行方向別の車線があります。早めに右の車線へ」 */
+export function lanePhrase(m: Maneuver): string {
+  if (!m.lane || (m.kind !== 'right' && m.kind !== 'left')) return '';
+  const side = TURN_WORD[m.kind];
+  return m.lane === 'shinpou' ? `。進行方向別の車線があります。早めに${side}の車線へ` : `。${side}の車線へ`;
 }
 
 const MERGE_M = 30; // これより近い曲がる地点は 1 つにまとめる
@@ -415,7 +444,7 @@ export class Guide {
           done.add('far2');
         }
       } else if (toNext <= far && toNext > near * 2 && !done.has('far')) {
-        speeches.push({ text: `${distancePhrase(toNext)}、${turnPhrase(next, sigNo)}`, urgent: false });
+        speeches.push({ text: `${distancePhrase(toNext)}、${turnPhrase(next, sigNo)}${lanePhrase(next)}`, urgent: false });
         done.add('far');
       }
       this.said.set(i, done);
@@ -441,6 +470,20 @@ export class Guide {
       speeches,
     };
   }
+}
+
+/** lanes.json を節点の番号の表にする。道路網と番号が合わない（座標が 2 m 以上ずれる）ものは捨てる。 */
+export function laneIndex(g: Graph, nodes: [number, number, number, [number, number][]][]): { index: LaneIndex; mismatched: number } {
+  const index: LaneIndex = new Map();
+  let mismatched = 0;
+  for (const [n, lon, lat, by] of nodes) {
+    if (n >= g.nodeLon.length || Math.abs(g.nodeLon[n] / 1e7 - lon) > 2e-5 || Math.abs(g.nodeLat[n] / 1e7 - lat) > 2e-5) {
+      mismatched++;
+      continue;
+    }
+    index.set(n, by);
+  }
+  return { index, mismatched };
 }
 
 /** twostep.json を節点の番号の表にする。道路網と番号が合わない（座標が 2 m 以上ずれる）ものは捨てる。 */

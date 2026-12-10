@@ -227,6 +227,42 @@ class Matching(unittest.TestCase):
         sure, maybe = J.two_step(res, self.g)[0]
         self.assertEqual((sorted(sure), maybe), ([180, 270], []))
 
+    def test_lane_info(self):
+        # 東の道（両方向）に帯数 4 → 東から入る向き（270）は片側 2 車線以上が確か。北の道の帯数 ３ は決められないので付けない。
+        # 南の道の中心の 8 m 手前までの進行方向別通行区分 → 南から入る向き（0）に印。西の道の交差点から遠い区分は合わない
+        east = ';'.join(self.ll(x, y) for x, y in [(5, 1), (95, 1)])
+        north = ';'.join(self.ll(x, y) for x, y in [(1, 5), (1, 95)])
+        south = ';'.join(self.ll(x, y) for x, y in [(1, -50), (1, -8)])
+        west = ';'.join(self.ll(x, y) for x, y in [(-40, 1), (-70, 1)])
+        rows = [row('20', coords=east, lanes='4'), row('20', coords=north, lanes='３'),
+                row('58', coords=south), row('58', coords=west)]
+        res = J.build(rows, self.g, log=lambda *a: None)
+        lanes, stats = J.lane_info(res, self.g)
+        self.assertEqual(dict(lanes), {0: {270: J.LANE_MULTI, 0: J.LANE_SHINPOU}})
+        self.assertEqual(stats['進行方向別:入り方に合った'], 1)
+        self.assertEqual(stats['進行方向別:交差点に合わない'], 1)
+        # 点 1 個の行: 東の道の中心から 12 m・道から 3 m → 東から入る向きに印。交差点から 60 m の点は合わない
+        res_pt = J.build([row('58', coords=self.ll(12, 3)), row('58', coords=self.ll(1, 60))], self.g, log=lambda *a: None)
+        lanes_pt, stats_pt = J.lane_info(res_pt, self.g)
+        self.assertEqual(dict(lanes_pt), {0: {270: J.LANE_SHINPOU}})
+        self.assertEqual((stats_pt['進行方向別:入り方に合った'], stats_pt['進行方向別:交差点に合わない']), (1, 1))
+        # 法律上の一方通行（西向きだけ通れる）なら帯数 2 で確か
+        ow = ';'.join(self.ll(x, y) for x, y in [(5, 1), (95, 1)])
+        rows2 = [row('20', coords=east, lanes='２'), row('11', coords=ow, dir_code='1', target=[('0', '2400', '9', '1', '', '', '')])]
+        lanes2, _ = J.lane_info(J.build(rows2, self.g, log=lambda *a: None), self.g)
+        self.assertEqual(dict(lanes2), {0: {270: J.LANE_MULTI}})
+        # 両方向の道の帯数 ２ は付けない
+        lanes3, _ = J.lane_info(J.build([row('20', coords=east, lanes='２')], self.g, log=lambda *a: None), self.g)
+        self.assertEqual(dict(lanes3), {})
+        # 書き出し（lanes.json）に節点の番号・座標・向きと印が出る
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            J.write_outputs(res, self.g, d, 0.1, {'jartic': 'test'})
+            with open(os.path.join(d, 'lanes.json'), encoding='utf-8') as f:
+                (n, lon, lat, by), = json.load(f)['nodes']
+            self.assertEqual((n, by), (0, [[0, J.LANE_SHINPOU], [270, J.LANE_MULTI]]))
+
     def test_write_outputs(self):
         import json
         import tempfile

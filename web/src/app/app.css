@@ -545,6 +545,21 @@ body,
 .guide-twostep.maybe {
   background: #fff;
 }
+/* 札を 1 行に並べる（収まらなければ折り返す） */
+.guide-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+/* 寄る車線（白地に黒） */
+.guide-lane {
+  background: #fff;
+  color: #000;
+  font-size: 16px;
+  font-weight: 800;
+  padding: 0 8px;
+  border-radius: 6px;
+}
 /* 何個目の信号で曲がるか（黒地に白。二段階右折の札と並ぶ） */
 .guide-signal {
   background: #1d1d1d;

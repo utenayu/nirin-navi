@@ -42,7 +42,7 @@ HEADER_EXPECT = {11: '共通規制種別コード', 12: '点・線・面コー�
                  140: '車両通行帯数'}
 
 KINDS = {'5': '車両通行止め', '11': '一方通行', '20': '車両通行帯', '55': '二段階右折', '56': '小回り',
-         '63': '一時停止', '98': '信号機', '112': '最高速度'}
+         '58': '進行方向別通行区分', '63': '一時停止', '98': '信号機', '112': '最高速度'}
 
 PLACEHOLDER_D = '100000000000000'   # 対象コード 44「その他」。時間・曜日だけの組に入る仮の値として使われている
 
@@ -469,6 +469,7 @@ def build(rows, g, log=lambda *a: print(*a, flush=True)):
         return rule_ix[k]
 
     stops, signals, komawari, twostep_sign = [], [], [], []
+    shinpou = []                      # 進行方向別通行区分: (区間の一覧, 線の始めの x, y, 終わりの x, y)
     speed_seg = {}                    # 区間 → (制限速度, 条件)
     oneway_feats, closure_feats = [], []
     lanes_seg = defaultdict(list)     # 区間 → [帯数]
@@ -503,6 +504,13 @@ def build(rows, g, log=lambda *a: print(*a, flush=True)):
         for pts in lines:
             if len(pts) < 2:
                 stats['点 1 個の線:' + KINDS[kind]] += 1
+                if kind == '58' and pts:
+                    # 進行方向別通行区分の点 1 個の行（愛知で約 3 分の 1）: いちばん近い区間（15 m 以内）に置き、
+                    # 交差点は lane_info で点から 30 m 以内の、その区間の端の節点に決める
+                    x, y = g.proj.xy(pts[0][0], pts[0][1])
+                    m = match_point(g, float(x), float(y), 15.0)
+                    if m:
+                        shinpou.append(({m['seg']: 1}, float(x), float(y), float(x), float(y)))
                 continue
             lon = np.array([p[0] for p in pts])
             lat = np.array([p[1] for p in pts])
@@ -534,6 +542,8 @@ def build(rows, g, log=lambda *a: print(*a, flush=True)):
                 rid = rule_id(rule)
                 for s in segs:
                     closure_feats.append((s, rid, r[COL['name']].strip()))
+            elif kind == '58':
+                shinpou.append((segs, float(xs[0]), float(ys[0]), float(xs[-1]), float(ys[-1])))
             elif kind == '20':
                 v = _num(r[COL['lanes']].translate(ZEN))
                 if v:
@@ -586,7 +596,7 @@ def build(rows, g, log=lambda *a: print(*a, flush=True)):
     return {'stats': stats, 'issues': issues, 'rules': rules, 'stops': stop_out,
             'speed_seg': speed_seg, 'oneway': oneway_feats, 'closures': closure_feats,
             'lanes_seg': dict(lanes_seg), 'signal_nodes': signal_nodes, 'komawari_nodes': komawari_nodes,
-            'twostep_sign': twostep_sign, 'line_cov': line_cov}
+            'twostep_sign': twostep_sign, 'line_cov': line_cov, 'shinpou': shinpou}
 
 
 def nearest_node(g, x, y, maxd, min_degree=1):
@@ -665,6 +675,56 @@ def two_step(res, g):
     return out
 
 
+LANE_MULTI = 1     # その入り方は片側 2 車線以上が確か
+LANE_SHINPOU = 2   # その入り方の交差点の手前に進行方向別通行区分（路面の矢印で分けた車線）がある
+
+
+def lane_info(res, g):
+    """交差点への入り方ごとの車線の印（案内の「右の車線へ」に使う。道路交通法 34 条 1・2・4 項、35 条 1 項）。
+    片側 2 車線以上が確か: 法律上の一方通行の道で帯数 2 以上、両方向の道で 4 以上（帯数が片側の数か両側の合計か
+    決められないため、どちらの読み方でも片側 2 以上になるものだけ。two_step と同じ考え方）。
+    進行方向別通行区分（58）は 10〜70 m の線で、交差点に近い方の端（30 m 以内の 3 本以上の道が集まる節点）を
+    その区分の交差点とし、線に合った区間のうちその節点につながるものの入り方に印を付ける。
+    戻り値: (節点 → {入り方の向き(整数): 印}, 集計)"""
+    stats = Counter()
+    legal_oneway = {sg for sg, _, rid in res['oneway'] if res['rules'][rid]['m'] & MOPED}
+    out = defaultdict(dict)
+
+    def mark(n, s, flag):
+        b = approach(g, s, n)
+        if b is None:
+            return False
+        k = int(round(b)) % 360
+        out[n][k] = out[n].get(k, 0) | flag
+        return True
+
+    for s, v in res['lanes_seg'].items():
+        lanes = max(v)
+        if lanes >= 4 or (s in legal_oneway and lanes >= 2):
+            for n in (int(g.seg_u[s]), int(g.seg_v[s])):
+                if n >= 0 and g.degree[n] >= 3 and mark(n, s, LANE_MULTI):
+                    stats['片側 2 車線以上の入り方'] += 1
+    for segs, x0, y0, x1, y1 in res.get('shinpou', []):
+        best = None
+        for x, y in ((x0, y0), (x1, y1)):
+            n = nearest_node(g, x, y, 30.0, 3)
+            if n is None:
+                continue
+            d = math.hypot(float(g.nx[n]) - x, float(g.ny[n]) - y)
+            if best is None or d < best[1]:
+                best = (n, d)
+        if best is None:
+            stats['進行方向別:交差点に合わない'] += 1
+            continue
+        n = best[0]
+        hit = False
+        for s in segs:
+            if n in (int(g.seg_u[s]), int(g.seg_v[s])):
+                hit = mark(n, s, LANE_SHINPOU) or hit
+        stats['進行方向別:入り方に合った' if hit else '進行方向別:入り方に合わない'] += 1
+    return out, stats
+
+
 def write_outputs(res, g, out_dir, cell, source):
     """画面用の升のファイル（c/ix_iy.json）・目録（manifest.json）・区間の属性（segments.json）を書く。"""
     os.makedirs(os.path.join(out_dir, 'c'), exist_ok=True)
@@ -738,6 +798,16 @@ def write_outputs(res, g, out_dir, cell, source):
     # 二段階右折の交差点: [節点の番号, 経度, 緯度, 確かな入り方の向き, かもしれない入り方の向き]
     with open(os.path.join(out_dir, 'twostep.json'), 'w', encoding='utf-8') as f:
         json.dump({'source': source, 'nodes': ts_nodes}, f, ensure_ascii=False, separators=(',', ':'))
+    # 交差点への入り方ごとの車線の印: [節点の番号, 経度, 緯度, [[入り方の向き, 印], …]]（印は LANE_MULTI・LANE_SHINPOU の和）
+    lanes, lstats = lane_info(res, g)
+    lane_nodes = []
+    for n, by in sorted(lanes.items()):
+        lon, lat = g.proj.lonlat(g.nx[n], g.ny[n])
+        lane_nodes.append([int(n), round(float(lon), 6), round(float(lat), 6), [[b, f] for b, f in sorted(by.items())]])
+    with open(os.path.join(out_dir, 'lanes.json'), 'w', encoding='utf-8') as f:
+        json.dump({'source': source, 'nodes': lane_nodes}, f, ensure_ascii=False, separators=(',', ':'))
+    for k, v in sorted(lstats.items()):
+        print('  車線の印 %s: %d' % (k, v))
     return manifest
 
 

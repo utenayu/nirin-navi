@@ -6,7 +6,7 @@ import { test } from 'node:test';
 
 import { Router } from '../src/route/astar.ts';
 import { F_MOPED, F_MOTO, F_SMALL, type Graph } from '../src/route/graph.ts';
-import { distancePhrase, Guide, maneuvers, twoStepIndex, turnAngle } from '../src/route/guide.ts';
+import { cumulative, distancePhrase, Guide, laneIndex, lanePhrase, maneuvers, pointAt, twoStepIndex, turnAngle } from '../src/route/guide.ts';
 import { RouteService } from '../src/route/service.ts';
 
 const STEP = 27000; // 1e-7 度。緯度で約 300 m
@@ -108,6 +108,55 @@ test('曲がる地点の取り出しと二段階右折の印', () => {
   if (plan.result.nodes.includes(7)) assert.equal(rights[0].twostep, 'sure');
   // 126cc 以上には二段階右折の印を付けない
   assert.ok(maneuvers(g, plan, 'moto', ts.index).every((m) => !m.twostep));
+});
+
+test('寄る車線: 片側 2 車線以上は「左の車線へ」、進行方向別は「早めに右の車線へ」。原付一種の二段階右折では言わない', () => {
+  // 3×3 の格子で 0 →(東) 1 で左折 →(北) 4 で右折 →(東) 5
+  const g = grid(3, 3);
+  const svc = new RouteService(g, { nodes: 9, edges: 0, files: {} as never }, 'http://x/');
+  const path = [0, 1, 4, 5];
+  const ok = new Set(path.slice(1).map((v, i) => `${path[i]}-${v}`));
+  const blocked = new Uint8Array(g.edgeTo.length);
+  for (let u = 0; u < 9; u++) for (let e = g.csrOffset[u]; e < g.csrOffset[u + 1]; e++) if (!ok.has(`${u}-${g.edgeTo[e]}`)) blocked[e] = 1;
+  const plan = svc.plan(ll(g, 0), ll(g, 5), { cls: 'moto', blocked });
+  assert.ok(plan);
+  assert.deepEqual(plan.result.nodes, path);
+  // 1 には東向きに入る向き（90）に片側 2 車線以上、4 には北向きに入る向き（0）に進行方向別。4 の南向き（180）は別の入り方
+  const { index, mismatched } = laneIndex(g, [
+    [1, ll(g, 1).lon, ll(g, 1).lat, [[90, 1]]],
+    [4, ll(g, 4).lon, ll(g, 4).lat, [[180, 3]]],
+    [99, 0, 0, [[0, 1]]],
+  ]);
+  assert.equal(mismatched, 1, '道路網に無い節点は捨てる');
+  const lanesOf = (items: ReturnType<typeof maneuvers>) => items.filter((m) => m.kind !== 'arrive').map((m) => `${m.kind}:${m.lane ?? '-'}`);
+  assert.deepEqual(lanesOf(maneuvers(g, plan, 'moto', undefined, null, index)), ['left:multi', 'right:-'], '入り方の向きが違えば付けない');
+  index.set(4, [[0, 2]]);
+  assert.deepEqual(lanesOf(maneuvers(g, plan, 'moto', undefined, null, index)), ['left:multi', 'right:shinpou']);
+  // 原付一種: 二段階右折の表が無いときは右折で言わない。二段階右折（確か・かも）の交差点でも言わない。そうでない交差点では言う
+  assert.deepEqual(lanesOf(maneuvers(g, plan, 'moped', undefined, null, index)), ['left:multi', 'right:-']);
+  const sure = twoStepIndex(g, [[4, ll(g, 4).lon, ll(g, 4).lat, [0], []]]).index;
+  const maybe = twoStepIndex(g, [[4, ll(g, 4).lon, ll(g, 4).lat, [], [0]]]).index;
+  const none = twoStepIndex(g, []).index;
+  assert.deepEqual(lanesOf(maneuvers(g, plan, 'moped', sure, null, index)), ['left:multi', 'right:-']);
+  assert.deepEqual(lanesOf(maneuvers(g, plan, 'moped', maybe, null, index)), ['left:multi', 'right:-']);
+  assert.deepEqual(lanesOf(maneuvers(g, plan, 'moped', none, null, index)), ['left:multi', 'right:shinpou']);
+  assert.deepEqual(lanesOf(maneuvers(g, plan, 'moto')), ['left:-', 'right:-'], '表が無ければ言わない');
+  // 言い方と、走ったときの先の予告（直前の案内には付けない）
+  const items = maneuvers(g, plan, 'moto', undefined, null, index);
+  assert.equal(lanePhrase(items[0]), '。左の車線へ');
+  assert.equal(lanePhrase(items[1]), '。進行方向別の車線があります。早めに右の車線へ');
+  const guide = new Guide(plan, items);
+  const cum = cumulative(plan.coords);
+  const said: string[] = [];
+  for (let d = 0; d <= cum[cum.length - 1]; d += 10) {
+    const p = pointAt(plan.coords, cum, d);
+    said.push(...guide.update(p[0], p[1], 5, 30).speeches.map((x) => x.text));
+  }
+  const far = said.filter((t) => t.includes('車線'));
+  assert.equal(far.length, 2, said.join(' / '));
+  assert.ok(/^\d+メートル先、左です。左の車線へ$/.test(far[0]), far[0]);
+  assert.ok(/^\d+メートル先、右です。進行方向別の車線があります。早めに右の車線へ$/.test(far[1]), far[1]);
+  assert.ok(said.some((t) => t === 'まもなく、右です'), said.join(' / '));
 });
 
 test('案内: 先の予告・直前・到着・経路から外れた', () => {

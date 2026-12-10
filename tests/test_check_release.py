@@ -24,6 +24,7 @@ def make(root, sha_turns=SHA, pois=2):
         'alerts/manifest.json': {},
         'alerts/segments.json': {'source': {'graph_core_sha256': SHA}},
         'alerts/twostep.json': {'source': {'graph_core_sha256': SHA}},
+        'alerts/lanes.json': {'source': {'graph_core_sha256': SHA}, 'nodes': []},
         'alerts/jartic_source.json': {'targetMonth': '2026年10月'},
         'address/towns.json': {'towns': [1, 2]},
         'names/names.json': {'items': [1]},

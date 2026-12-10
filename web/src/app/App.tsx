@@ -12,7 +12,7 @@ import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
 import { simPathAlongOneway, simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, turnIndex, type TurnIndex, type VehicleClass } from '../route/astar.ts';
 import { addPoiLayers, addSignalLayer, signalsToGeoJSON, CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
-import { cumulative, Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
+import { cumulative, Guide, laneIndex, maneuvers, twoStepIndex, type GuideState, type LaneIndex, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
 import { blockedEdges, segmentBits, type SegmentsJson } from '../route/restrict.ts';
 import { RoadMatcher, type Match } from '../alerts/roadmatch.ts';
 import { MotorwayIndex, motorwayProfile, type MotorwayJson } from '../route/motorway.ts';
@@ -74,6 +74,7 @@ declare global {
       guide?: GuideState | null;
       maneuvers?: Maneuver[];
       twostep?: { sure: number; maybe: number; mismatched: number };
+      lanes?: { nodes: number; mismatched: number };
       restrict?: { edges: number } | null;
       road?: Match | null;
       matcherMs?: number;
@@ -260,6 +261,8 @@ export function App({ data }: { data: DataChoice }) {
   const longPress = useRef<(ll: LonLat) => void>(() => {});
   const svcRef = useRef<RouteService | null>(null);
   const twoStep = useRef<Promise<TwoStepIndex | null> | null>(null);
+  const lanesP = useRef<Promise<LaneIndex | null> | null>(null);
+  const lanesRef = useRef<LaneIndex | null>(null); // 交差点への入り方ごとの車線の印（「右の車線へ」の案内。読めたら）
   const tsRef = useRef<TwoStepIndex | null>(null);
   const guideRef = useRef<Guide | null>(null);
   const [guideState, setGuideState] = useState<GuideState | null>(null);
@@ -632,6 +635,25 @@ export function App({ data }: { data: DataChoice }) {
     return twoStep.current;
   };
 
+  // 交差点への入り方ごとの車線の印（案内の「右の車線へ」）。読めなければ言わない。古いデータの版には無い
+  const getLanes = (svc: RouteService): Promise<LaneIndex | null> => {
+    if (!lanesP.current) {
+      lanesP.current = fetch(new URL('lanes.json', ALERTS_BASE))
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`lanes.json を取り寄せられません（${r.status}）`))))
+        .then((d: { nodes: [number, number, number, [number, number][]][] }) => {
+          const { index, mismatched } = laneIndex(svc.graph, d.nodes);
+          lanesRef.current = index;
+          if (window.__nv) window.__nv.lanes = { nodes: index.size, mismatched };
+          return index;
+        })
+        .catch((err) => {
+          console.warn('車線の表を読めません', err);
+          return null;
+        });
+    }
+    return lanesP.current;
+  };
+
   // JARTIC の一方通行・通行止めの区間（経路探索で避ける）。道路網と作った版が違えば区間の番号が合わないので使わない
   const getSegments = (svc: RouteService): Promise<SegmentsJson | null> => {
     if (!segments.current) {
@@ -819,6 +841,7 @@ export function App({ data }: { data: DataChoice }) {
           getSegments(svc),
           getTurns(svc),
           getMotorway(svc),
+          getLanes(svc),
         ]);
         if (cancelled) return;
         // 規制は探すときの時刻と区分で効くものだけ（7〜9 時の一方通行など）
@@ -880,7 +903,7 @@ export function App({ data }: { data: DataChoice }) {
       setGuideState(null);
       return;
     }
-    const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined, mwIndex.current);
+    const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined, mwIndex.current, lanesRef.current);
     const sig = signalsRef.current && plan.detailed ? signalsAlong(plan.coords, cumulative(plan.coords), signalsRef.current) : null;
     const g = new Guide(plan, items, motorwayProfile(svc.graph, plan, CLASS_RULES[cls].mask, mwIndex.current), sig);
     if (!guideRef.current && announceGuide.current && dest) {

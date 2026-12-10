@@ -103,9 +103,17 @@ export function GuidePanel({
             {far && <span className="guide-hw-dist">あと {formatDistance(state.toNext)}</span>}
           </div>
         )}
-        {!far && state.signalNo && <div className="guide-signal">{state.signalNo === 1 ? '次の信号' : `${state.signalNo}つ目の信号`}</div>}
-        {!far && next?.twostep && (
-          <div className={`guide-twostep ${next.twostep}`}>{next.twostep === 'sure' ? '二段階右折' : '二段階右折かも'}</div>
+        {!far && next && (state.signalNo || next.lane || next.twostep) && (
+          // 何個目の信号・寄る車線・二段階右折の札は 1 行に並べる（縦に積むと案内の枠が高くなり地図を隠す）
+          <div className="guide-tags">
+            {state.signalNo && <span className="guide-signal">{state.signalNo === 1 ? '次の信号' : `${state.signalNo}つ目の信号`}</span>}
+            {next.lane && (next.kind === 'right' || next.kind === 'left') && (
+              <span className="guide-lane">{`${next.lane === 'shinpou' ? '早めに' : ''}${TURN_WORD[next.kind]}の車線へ`}</span>
+            )}
+            {next.twostep && (
+              <span className={`guide-twostep ${next.twostep}`}>{next.twostep === 'sure' ? '二段階右折' : '二段階右折かも'}</span>
+            )}
+          </div>
         )}
         <div className="guide-sub">
           残り {formatDistance(state.remaining)}・約 {formatDuration(state.remainingSec)}
