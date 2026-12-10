@@ -663,11 +663,17 @@ body,
   outline: 3px solid #ffd400;
 }
 
-/* 地図の印（コンビニ・ガソリンスタンド）を押したとき */
+/* 地図の印（コンビニ・ガソリンスタンド・バイク駐車場など）を押したとき */
 .poi-sheet .poi-kind {
   margin: 0;
   font-size: 15px;
   font-weight: 700;
+}
+.poi-sheet .poi-info {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: #3b2a8f;
 }
 .poi-sheet .row {
   display: flex;

@@ -1,5 +1,6 @@
-// コンビニ・ガソリンスタンド・速度取締機の印（data/pois/pois.json。pipeline/build_pois.py が OSM から作る）。
-// 印の絵は画面の中で描く（コンビニは緑の丸に買い物かご、ガソリンは赤の丸に給油機、速度取締機は橙の丸にカメラ）。
+// コンビニ・ガソリンスタンド・速度取締機・バイク駐車場の印（data/pois/pois.json。pipeline/build_pois.py が OSM から作る）。
+// 印の絵は画面の中で描く（コンビニは緑の丸に買い物かご、ガソリンは赤の丸に給油機、速度取締機は橙の丸にカメラ、
+// バイク駐車場は紫の丸に P と車輪）。
 // 店の名前は拡大したときだけ出す。
 import type { Map as MlMap } from 'maplibre-gl';
 
@@ -8,11 +9,13 @@ export interface PoisJson {
   kinds: string[];
   items: [number, number, number, string][]; // [種類, 経度e5, 緯度e5, 表示名]
   cameras?: [number, number][]; // 速度取締機 [経度e5, 緯度e5]（2026-12-11 から。地図では種類 2 として描く）
+  parking?: [number, number, string, string][]; // バイク駐車場 [経度e5, 緯度e5, 名前, 説明]（2026-12-11 から。種類 3）
 }
 
-/** 地図の上の種類の番号 → 名前（2 は cameras から足す） */
-export const POI_KIND_NAME = ['コンビニ', 'ガソリンスタンド', '速度取締機'];
+/** 地図の上の種類の番号 → 名前（2 は cameras、3 は parking から足す） */
+export const POI_KIND_NAME = ['コンビニ', 'ガソリンスタンド', '速度取締機', 'バイク駐車場'];
 export const CAMERA_KIND = 2;
+export const PARKING_KIND = 3;
 
 /** 印の GeoJSON（点だけ） */
 export interface PoiCollection {
@@ -20,30 +23,32 @@ export interface PoiCollection {
   features: {
     type: 'Feature';
     id: number;
-    properties: { k: number; name: string; icon: string };
+    properties: { k: number; name: string; icon: string; info: string };
     geometry: { type: 'Point'; coordinates: [number, number] };
   }[];
 }
 
 export const POI_SOURCE = 'go2-pois';
 export const POI_LAYERS = ['go2-pois-icon'];
-const ICON = ['go2-conveni', 'go2-fuel', 'go2-camera'];
-const COLOR = ['#16843a', '#d3382c', '#e8590c'];
+const ICON = ['go2-conveni', 'go2-fuel', 'go2-camera', 'go2-moto-parking'];
+const COLOR = ['#16843a', '#d3382c', '#e8590c', '#6741d9'];
 const PX = 2; // 画素の倍率（Retina で滲まない）
 const SIZE = 26; // 印の大きさ（CSS の画素）
 
-/** pois.json を GeoJSON にする（速度取締機は種類 2 の印として後ろに足す）。 */
+/** pois.json を GeoJSON にする（速度取締機は種類 2、バイク駐車場は種類 3 の印として後ろに足す）。 */
 export function poisToGeoJSON(d: PoisJson): PoiCollection {
-  const rows: [number, number, number, string][] = [
-    ...d.items,
-    ...(d.cameras ?? []).map(([x, y]): [number, number, number, string] => [CAMERA_KIND, x, y, '']),
+  type Row = [number, number, number, string, string];
+  const rows: Row[] = [
+    ...d.items.map(([k, x, y, name]): Row => [k, x, y, name, '']),
+    ...(d.cameras ?? []).map(([x, y]): Row => [CAMERA_KIND, x, y, '', '']),
+    ...(d.parking ?? []).map(([x, y, name, info]): Row => [PARKING_KIND, x, y, name, info]),
   ];
   return {
     type: 'FeatureCollection',
-    features: rows.map(([k, x, y, name], i) => ({
+    features: rows.map(([k, x, y, name, info], i) => ({
       type: 'Feature',
       id: i,
-      properties: { k, name, icon: ICON[k] ?? ICON[0] },
+      properties: { k, name, icon: ICON[k] ?? ICON[0], info },
       geometry: { type: 'Point', coordinates: [x / 1e5, y / 1e5] },
     })),
   };
@@ -82,6 +87,23 @@ function drawIcon(kind: number): ImageData {
     g.lineTo(8.4, 19);
     g.closePath();
     g.fill();
+  } else if (kind === PARKING_KIND) {
+    // バイク駐車場: 太い P と、下に 2 つの車輪
+    g.font = 'bold 13px sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText('P', r, 10.6);
+    g.lineWidth = 1.6;
+    for (const cx of [8.6, 17.4]) {
+      g.beginPath();
+      g.arc(cx, 18.2, 2.5, 0, Math.PI * 2);
+      g.stroke();
+    }
+    g.beginPath();
+    g.moveTo(8.6, 18.2);
+    g.lineTo(13, 15.6);
+    g.lineTo(17.4, 18.2);
+    g.stroke();
   } else if (kind === CAMERA_KIND) {
     // カメラ: 本体・レンズ・前の箱
     g.fillRect(5.5, 9.5, 12, 8.5);
@@ -131,7 +153,7 @@ export function addPoiLayers(map: MlMap, data: PoiCollection, visible: boolean):
       'icon-image': ['get', 'icon'],
       'icon-size': ['interpolate', ['linear'], ['zoom'], 12.5, 0.7, 15, 1],
       'icon-allow-overlap': ['step', ['zoom'], false, 15, true],
-      // 速度取締機 → ガソリン → コンビニの順に先に置く（重なったときに残す）
+      // バイク駐車場 → 速度取締機 → ガソリン → コンビニの順に先に置く（重なったときに残す）
       'symbol-sort-key': ['-', 1, ['get', 'k']],
       'text-field': ['step', ['zoom'], '', 15.5, ['get', 'name']],
       'text-font': ['Noto Sans Medium'],

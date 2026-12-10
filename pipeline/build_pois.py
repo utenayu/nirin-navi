@@ -7,6 +7,9 @@
   名前が無い店も入れる（名前の索引 names.json と違い、地図の印のため）。
   "cameras": [[経度e5, 緯度e5], ...] は速度取締機（highway=speed_camera の点。2026-12-11 に足した。items と別の
   項目にしたのは、知らない種類の番号を古い版のアプリがコンビニの印で描かないため）。
+  "parking": [[経度e5, 緯度e5, 名前, 説明], ...] は二輪の停められる駐車場（2026-12-11 に足した。cameras と同じく別の項目）。
+  amenity=motorcycle_parking と、二輪可（motorcycle・moped が yes / designated、capacity:motorcycle）の駐車場・駐輪場。
+  access が private / no のもの（従業員用など）は入れない。説明は「有料・30台・24時間」のような短い日本語。
   way・区域は点の平均を代表点にする。同じ種類で 40 m 以内に重なったもの（店の点と建物の way など）は 1 つにする
   （表示名のある方を残す）。
 範囲: --bbox の四角に代表点が入るもの。
@@ -55,6 +58,52 @@ def center(o):
     return (sum(p.lon for p in pts) / len(pts), sum(p.lat for p in pts) / len(pts))
 
 
+YES = ('yes', 'designated')
+
+
+def is_moto_parking(t):
+    """二輪の停められる駐車場か（一般の人が使えないものは除く）。"""
+    if t.get('access') in ('private', 'no'):
+        return False
+    if any(w in (t.get('name') or '') for w in ('従業員', '社員', '関係者')):   # access が無くても名前で分かるもの
+        return False
+    a = t.get('amenity')
+    if a == 'motorcycle_parking':
+        return t.get('motorcycle') != 'no'
+    if a == 'parking':
+        cap = t.get('capacity:motorcycle', '')
+        return t.get('motorcycle') in YES or (cap.isdigit() and int(cap) > 0)
+    if a == 'bicycle_parking':
+        return t.get('motorcycle') in YES or t.get('moped') in YES
+    return False
+
+
+def parking_info(t):
+    """札に出す短い説明（「有料・30台・24時間・利用者のみ」）。"""
+    out = []
+    fee = t.get('fee')
+    if fee == 'yes':
+        out.append('有料')
+    elif fee == 'no':
+        out.append('無料')
+    cap = t.get('capacity:motorcycle') or (t.get('capacity') if t.get('amenity') == 'motorcycle_parking' else None)
+    if cap and cap.isdigit():
+        out.append('%s台' % cap)
+    oh = (t.get('opening_hours') or '').strip()
+    if oh == '24/7':
+        out.append('24時間')
+    elif oh:
+        out.append('時間 ' + oh)
+    if t.get('access') == 'customers':
+        out.append('利用者のみ')
+    if t.get('amenity') == 'bicycle_parking':
+        out.append('駐輪場')
+    op = t.get('operator')
+    if op and op != t.get('name'):
+        out.append(op)
+    return '・'.join(out)
+
+
 def is_camera(o):
     return o.is_node() and o.tags.get('highway') == 'speed_camera'
 
@@ -85,6 +134,7 @@ def dedupe(raw):
 def collect(pbf, bbox, tmp):
     w, s, e, n = bbox
     raw = []
+    parks = []
     cams = set()
     keys = osmium.filter.KeyFilter('shop', 'amenity')
     fp = (osmium.FileProcessor(pbf)
@@ -103,13 +153,20 @@ def collect(pbf, bbox, tmp):
         if o.is_area() and o.from_way():   # 閉じた way は way として読む（2 重にしない）
             continue
         k = kind_of(o.tags)
-        if k is None:
+        moto = is_moto_parking(o.tags)
+        if k is None and not moto:
             continue
         c = center(o)
         if c is None or not (w <= c[0] <= e and s <= c[1] <= n):
             continue
-        raw.append((k, c[0], c[1], label_of(o.tags)))
-    return dedupe(raw), sorted([list(c) for c in cams])
+        if moto:
+            parks.append((c[0], c[1], o.tags.get('name:ja') or o.tags.get('name') or '', parking_info(o.tags)))
+        if k is not None:
+            raw.append((k, c[0], c[1], label_of(o.tags)))
+    # 駐車場は種類 0 として重なりを除き、説明を戻す
+    info = {(int(round(x * 1e5)), int(round(y * 1e5))): d for x, y, _, d in parks}
+    parking = [[x, y, name, info[(x, y)]] for _, x, y, name in dedupe([(0, x, y, n) for x, y, n, _ in parks])]
+    return dedupe(raw), sorted([list(c) for c in cams]), parking
 
 
 def main(argv=None):
@@ -121,15 +178,16 @@ def main(argv=None):
     bbox = [float(v) for v in a.bbox.split(',')]
     t0 = time.time()
     with tempfile.TemporaryDirectory() as tmp:
-        items, cameras = collect(a.pbf, bbox, tmp)
+        items, cameras, parking = collect(a.pbf, bbox, tmp)
     os.makedirs(a.out_dir, exist_ok=True)
     p = os.path.join(a.out_dir, 'pois.json')
     with open(p, 'w', encoding='utf-8') as f:
-        f.write(json.dumps({'version': os.path.basename(a.pbf), 'kinds': KINDS, 'items': items, 'cameras': cameras},
+        f.write(json.dumps({'version': os.path.basename(a.pbf), 'kinds': KINDS, 'items': items, 'cameras': cameras,
+                            'parking': parking},
                            ensure_ascii=False, separators=(',', ':')))
     counts = [sum(1 for it in items if it[0] == k) for k in range(len(KINDS))]
-    print('印 %d 件（%s）・速度取締機 %d・名前あり %d・%.2f MB・%.0f 秒' % (
-        len(items), '・'.join('%s %d' % kc for kc in zip(KINDS, counts)), len(cameras),
+    print('印 %d 件（%s）・速度取締機 %d・バイク駐車場 %d・名前あり %d・%.2f MB・%.0f 秒' % (
+        len(items), '・'.join('%s %d' % kc for kc in zip(KINDS, counts)), len(cameras), len(parking),
         sum(1 for it in items if it[3]), os.path.getsize(p) / 1e6, time.time() - t0), flush=True)
     return 0
 

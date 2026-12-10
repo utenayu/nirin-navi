@@ -11,7 +11,7 @@ import { Announcer } from '../alerts/announcer.ts';
 import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
 import { simPathAlongOneway, simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, turnIndex, type TurnIndex, type VehicleClass } from '../route/astar.ts';
-import { addPoiLayers, CAMERA_KIND, POI_KIND_NAME, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
+import { addPoiLayers, CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
 import { Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
 import { blockedEdges, segmentBits, type SegmentsJson } from '../route/restrict.ts';
 import { RoadMatcher, type Match } from '../alerts/roadmatch.ts';
@@ -52,7 +52,7 @@ const SIM_DEST = { lon: 136.89925, lat: 35.18405, label: '名古屋城' };
 const REROUTE_MS = 8000; // 探し直しの間をこれだけ空ける
 const CLASS_KEY = 'nirin-navi:class';
 const POLICE_KEY = 'go2:police'; // 取締りの重点路線・可搬式オービスの予定を知らせるか（'0' で知らせない）
-const POI_KEY = 'go2:pois'; // コンビニ・ガソリンスタンド・速度取締機の印を出すか（'0' で出さない。走行中の速度取締機の知らせは出す）
+const POI_KEY = 'go2:pois'; // コンビニ・ガソリンスタンド・バイク駐車場・速度取締機の印を出すか（'0' で出さない。走行中の速度取締機の知らせは出す）
 const OPEN_ZOOM = 15; // 開いて現在地が取れたときの拡大率
 const CLASSES: VehicleClass[] = ['moped', 'small', 'moto'];
 
@@ -81,6 +81,7 @@ declare global {
       turns?: { rules: number; mismatched: boolean } | null;
       pois?: number;
       cameras?: number;
+      parking?: number;
       police?: number;
       policeHits?: string[];
     };
@@ -225,7 +226,7 @@ export function App({ data }: { data: DataChoice }) {
   const turnsRef = useRef<Promise<TurnIndex | null> | null>(null);
   const announceGuide = useRef(false); // 走行中に目的地を決めたら、案内の始まりを言う
   const firstFix = useRef(false);
-  const [poiPick, setPoiPick] = useState<{ lon: number; lat: number; k: number; name: string } | null>(null);
+  const [poiPick, setPoiPick] = useState<{ lon: number; lat: number; k: number; name: string; info: string } | null>(null);
   const camerasRef = useRef<[number, number][]>([]); // 速度取締機（走行中に前方を知らせる）
   const showPoisRef = useRef(showPois);
   showPoisRef.current = showPois;
@@ -395,6 +396,7 @@ export function App({ data }: { data: DataChoice }) {
               if (window.__nv) {
                 window.__nv.pois = d.items.length;
                 window.__nv.cameras = camerasRef.current.length;
+                window.__nv.parking = d.parking?.length ?? 0;
               }
             })
             .catch((err) => console.warn('コンビニ・ガソリンスタンド・速度取締機の印を読めません', err));
@@ -413,7 +415,7 @@ export function App({ data }: { data: DataChoice }) {
             const f = ev.features?.[0];
             if (!f || f.geometry.type !== 'Point') return;
             const [lon, lat] = f.geometry.coordinates as [number, number];
-            setPoiPick({ lon, lat, k: Number(f.properties?.k ?? 0), name: String(f.properties?.name ?? '') });
+            setPoiPick({ lon, lat, k: Number(f.properties?.k ?? 0), name: String(f.properties?.name ?? ''), info: String(f.properties?.info ?? '') });
           });
           for (const id of ['route-alt-hit', POI_LAYERS[0]]) {
             m.on('mouseenter', id, () => (m.getCanvas().style.cursor = 'pointer'));
@@ -1349,7 +1351,7 @@ export function App({ data }: { data: DataChoice }) {
             aria-pressed={showPois}
             onClick={() => togglePois(!showPois)}
           >
-            コンビニ・ガソリンスタンド・速度取締機：{showPois ? '表示する' : '表示しない'}
+            コンビニ・ガソリンスタンド・バイク駐車場・速度取締機：{showPois ? '表示する' : '表示しない'}
           </button>
           <button
             type="button"
@@ -1386,8 +1388,13 @@ export function App({ data }: { data: DataChoice }) {
         <div className="sheet poi-sheet" role="dialog" aria-label="地図の印">
           <p className="sheet-title">{poiPick.name || POI_KIND_NAME[poiPick.k]}</p>
           <p className="poi-kind">
-            {poiPick.k === CAMERA_KIND ? '速度取締機（OpenStreetMap の登録。実際の場所と違うことがあります）' : POI_KIND_NAME[poiPick.k]}
+            {poiPick.k === CAMERA_KIND
+              ? '速度取締機（OpenStreetMap の登録。実際の場所と違うことがあります）'
+              : poiPick.k === PARKING_KIND
+                ? 'バイク駐車場（OpenStreetMap の登録。停められる車種・料金・時間は現地の案内で確かめてください）'
+                : POI_KIND_NAME[poiPick.k]}
           </p>
+          {poiPick.info && <p className="poi-info">{poiPick.info}</p>}
           <div className="row">
             {poiPick.k !== CAMERA_KIND && (
               <button

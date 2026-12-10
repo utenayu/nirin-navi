@@ -27,6 +27,13 @@ OSM = """<?xml version='1.0' encoding='UTF-8'?>
 <node id='12' version='1' lat='36.0400000' lon='138.0400000'><tag k='highway' v='speed_camera'/></node>
 <node id='13' version='1' lat='35.0500000' lon='137.0500000'/>
 <node id='14' version='1' lat='35.0510000' lon='137.0500000'/>
+<node id='20' version='1' lat='35.0600000' lon='137.0600000'><tag k='amenity' v='motorcycle_parking'/><tag k='name' v='栄バイク駐車場'/><tag k='fee' v='yes'/><tag k='capacity' v='30'/><tag k='opening_hours' v='24/7'/></node>
+<node id='21' version='1' lat='35.0600800' lon='137.0600000'><tag k='amenity' v='motorcycle_parking'/></node>
+<node id='22' version='1' lat='35.0700000' lon='137.0700000'><tag k='amenity' v='motorcycle_parking'/><tag k='access' v='private'/><tag k='operator' v='会社'/></node>
+<node id='23' version='1' lat='35.0800000' lon='137.0800000'><tag k='amenity' v='parking'/><tag k='motorcycle' v='yes'/><tag k='fee' v='no'/></node>
+<node id='24' version='1' lat='35.0900000' lon='137.0900000'><tag k='amenity' v='parking'/><tag k='name' v='車だけ'/></node>
+<node id='25' version='1' lat='35.0950000' lon='137.0950000'><tag k='amenity' v='bicycle_parking'/><tag k='moped' v='yes'/><tag k='access' v='customers'/></node>
+<node id='26' version='1' lat='35.0960000' lon='137.0960000'><tag k='amenity' v='bicycle_parking'/></node>
 <way id='99' version='1'><nd ref='13'/><nd ref='14'/><tag k='highway' v='primary'/><tag k='name' v='国道'/></way>
 <way id='100' version='1'><nd ref='2'/><nd ref='3'/><nd ref='4'/><nd ref='5'/><nd ref='2'/><tag k='building' v='yes'/><tag k='shop' v='convenience'/></way>
 </osm>
@@ -62,6 +69,19 @@ class PoisTest(unittest.TestCase):
     def test_cameras(self):
         # 速度取締機は items と別の項目。範囲の外は入れない。道の線は印にならない
         self.assertEqual(self.data['cameras'], [[13704000, 3504000]])
+
+    def test_parking(self):
+        # バイク駐車場・二輪可の駐車場と駐輪場。従業員用（private）・車だけの駐車場・ただの駐輪場は入れない。
+        # 約 9 m の 2 点は 1 つ（名前のある方）
+        self.assertEqual(self.data['parking'], [
+            [13706000, 3506000, '栄バイク駐車場', '有料・30台・24時間'],
+            [13708000, 3508000, '', '無料'],
+            [13709500, 3509500, '', '利用者のみ・駐輪場'],
+        ])
+        self.assertFalse(P.is_moto_parking({'amenity': 'motorcycle_parking', 'name': '従業員駐輪場'}))
+        self.assertTrue(P.is_moto_parking({'amenity': 'motorcycle_parking', 'name': '高蔵寺駅南口バイク駐車場'}))
+        # 駐車場は items（コンビニ・ガソリン）に混ぜない
+        self.assertEqual(len(self.data['items']), 3)
 
     def test_kind_and_label(self):
         self.assertEqual(P.kind_of({'shop': 'convenience'}), 0)
