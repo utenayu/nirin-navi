@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """OSM の .osm.pbf から、端末の中で経路探索する道路網を作る。段階 0 の版（v0）。
 
-v0 で入れていないもの（後の段階で足す）: 曲がる向きの規制（OSM の turn restriction・JARTIC の指定方向外）、
-JARTIC の規制（時間帯の通行止め・最高速度）、一方通行の除外（oneway:moped など）。
+曲がる向きの規制は OSM の turn restriction（右左折禁止・指定方向のみ）を turns.json に書く（2026-12-10）。
+入れていないもの: JARTIC の指定方向外、JARTIC の規制（時間帯の通行止め・最高速度は segments.json 側）、
+一方通行の除外（oneway:moped など）。
 通れる区分の決め方（access_bits）は仮。日本の OSM での motorcycle / moped の使い分けは段階 3 で確かめる。
 
 使い方: python pipeline/build_graph.py 入力.osm.pbf 出力フォルダ --bbox 西,南,東,北 [--tmp 作業用フォルダ]
-出力: graph.bin.gz.000…（経路探索の核）、shape.bin.gz.000…（線の形）、graph.json（件数・大きさ・分けたファイル名）
+出力: graph.bin.gz.000…（経路探索の核）、shape.bin.gz.000…（線の形）、graph.json（件数・大きさ・分けたファイル名）、
+      turns.json（曲がる向きの規制。{"source": {"graph_core_sha256"}, "turns": [[経由の節点, 入る区間, 出る区間, only], …]}）
       gzip -9 したものを --part-mib（既定 20）ごとに切る。Cloudflare Pages の 1 ファイル 25 MiB の上限のため
 """
 import argparse
@@ -93,6 +95,7 @@ def collect(pbf, bbox, tmp):
     flags = array('H')
     oneway = array('b')
     speed = array('B')
+    wids = array('q')
     fp = (osmium.FileProcessor(pbf)
           .with_locations('sparse_file_array,%s' % os.path.join(tmp, 'nodes.idx'))
           .with_filter(osmium.filter.KeyFilter('highway')))
@@ -136,9 +139,10 @@ def collect(pbf, bbox, tmp):
         flags.append(f)
         oneway.append(oneway_of(tags, hw))
         speed.append(speed_of(tags, hw))
+        wids.append(o.id)
     return (np.frombuffer(refs, np.int64), np.frombuffer(lons, np.int32), np.frombuffer(lats, np.int32),
             np.frombuffer(offs, np.int64), np.frombuffer(flags, np.uint16), np.frombuffer(oneway, np.int8),
-            np.frombuffer(speed, np.uint8))
+            np.frombuffer(speed, np.uint8)), np.frombuffer(wids, np.int64)
 
 
 def build(refs, lons, lats, offs, wflags, woneway, wspeed):
@@ -197,7 +201,79 @@ def build(refs, lons, lats, offs, wflags, woneway, wspeed):
     }
     stats = {'ways': int(nways), 'points': int(len(refs)), 'nodes': nnodes,
              'segments': int(len(seg_first)), 'edges': int(len(e_to))}
-    return arrays, stats
+    # 曲がる向きの規制を区間に当てるための対応（配列には入れない）
+    topo = {'node_osm': uniq[is_node], 'seg_way': seg_way, 'seg_u': u, 'seg_v': v}
+    return arrays, stats, topo
+
+
+# 曲がる向きの規制（OSM の type=restriction）。no_* はその曲がり方だけ、only_* はそれ以外を禁じる
+NO_TURN = {'no_right_turn', 'no_left_turn', 'no_u_turn', 'no_straight_on'}
+ONLY_TURN = {'only_right_turn', 'only_left_turn', 'only_straight_on'}
+TWO_WHEEL = {'motorcycle', 'moped', 'motor_vehicle', 'vehicle'}
+
+
+def restriction_of(tags):
+    """二輪に効く規制の種類（no_* / only_*）。効かないもの・条件つきだけのものは None。"""
+    r = tags.get('restriction:motorcycle') or tags.get('restriction')
+    if r not in NO_TURN and r not in ONLY_TURN:
+        return None
+    exc = {x.strip() for x in tags.get('except', '').split(';')}
+    if exc & TWO_WHEEL:
+        return None
+    return r
+
+
+def read_restrictions(pbf):
+    """[(種類, 入る way, 経由の node, 出る way)]。経由が way のもの（via が way）は使わない。"""
+    out = []
+    fp = osmium.FileProcessor(pbf, osmium.osm.RELATION).with_filter(osmium.filter.KeyFilter('type'))
+    for o in fp:
+        if o.tags.get('type') != 'restriction':
+            continue
+        r = restriction_of(o.tags)
+        if r is None:
+            continue
+        fr = [m.ref for m in o.members if m.role == 'from' and m.type == 'w']
+        to = [m.ref for m in o.members if m.role == 'to' and m.type == 'w']
+        via = [m.ref for m in o.members if m.role == 'via']
+        via_n = [m.ref for m in o.members if m.role == 'via' and m.type == 'n']
+        if len(fr) != 1 or len(to) != 1 or len(via) != 1 or len(via_n) != 1:
+            continue
+        out.append((r, fr[0], via_n[0], to[0]))
+    return out
+
+
+def restriction_turns(rels, wids, topo):
+    """規制を [経由の節点, 入る区間, 出る区間, only(0/1)] にする。way の端が経由の節点でないものは使わない。"""
+    node_osm = topo['node_osm']
+    seg_way, seg_u, seg_v = topo['seg_way'], topo['seg_u'], topo['seg_v']
+    way_idx = {int(w): i for i, w in enumerate(wids.tolist())}
+    by_way = {}
+    for s, w in enumerate(seg_way.tolist()):
+        by_way.setdefault(w, []).append(s)
+    turns = []
+    st = {'relations': len(rels), 'used': 0, 'no_way': 0, 'no_node': 0, 'not_end': 0}
+    for r, fw, vn, tw in rels:
+        if fw not in way_idx or tw not in way_idx:
+            st['no_way'] += 1
+            continue
+        k = int(np.searchsorted(node_osm, vn))
+        if k >= len(node_osm) or node_osm[k] != vn:
+            st['no_node'] += 1
+            continue
+
+        def touching(w):
+            return [s for s in by_way.get(way_idx[w], []) if seg_u[s] == k or seg_v[s] == k]
+
+        fs, ts = touching(fw), touching(tw)
+        # 経由の節点が way の途中だと、どちら側から入るか決まらない（OSM の決まりでは端）
+        if len(fs) != 1 or len(ts) != 1:
+            st['not_end'] += 1
+            continue
+        turns.append([k, fs[0], ts[0], 1 if r in ONLY_TURN else 0])
+        st['used'] += 1
+    turns.sort()
+    return turns, st
 
 
 def write_split(path, arrays, header, part, part_mib):
@@ -247,15 +323,23 @@ def main(argv=None):
         if a.tmp is None:
             shutil.rmtree(tmp, ignore_errors=True)
     t1 = time.time()
-    arrays, stats = build(*cols)
+    cols, wids = cols
+    arrays, stats, topo = build(*cols)
+    rels = read_restrictions(a.pbf)
+    turns, tstats = restriction_turns(rels, wids, topo)
     header = {'bbox': bbox, 'built': time.strftime('%Y-%m-%dT%H:%M:%S%z'), **stats}
     stats['files'] = {}
     for part, name in (('core', 'graph.bin'), ('shape', 'shape.bin')):
         stats['files'][part] = write_split(os.path.join(a.out, name), arrays, header, part, a.part_mib)
     stats['sec_read'] = round(t1 - t0, 1)
     stats['sec_build'] = round(time.time() - t1, 1)
+    stats['turns'] = tstats
     with open(os.path.join(a.out, 'graph.json'), 'w') as f:
         json.dump(stats, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(a.out, 'turns.json'), 'w') as f:
+        json.dump({'source': {'graph_core_sha256': stats['files']['core']['sha256_gz']}, 'turns': turns}, f,
+                  separators=(',', ':'))
+    print('曲がる向きの規制: %s' % tstats)
     print('道路網: way %(ways)d / 点 %(points)d / 節点 %(nodes)d / 区間 %(segments)d / 有向 %(edges)d' % stats)
     for part, info in stats['files'].items():
         print('%s: 圧縮前 %.1f MB / gzip %.1f MB / %d 個に分割'

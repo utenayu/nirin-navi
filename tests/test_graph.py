@@ -38,6 +38,18 @@ WAYS = [
     (109, [3, 13], {'highway': 'residential', 'access': 'private', 'motorcycle': 'yes'}),
     (110, [10, 15, 16], {'highway': 'residential'}),                 # 途中に形の点（15）
 ]
+# 曲がる向きの規制（id, 規制の印, [(役割, 種類, 番号)]）
+RELS = [
+    (1001, {'type': 'restriction', 'restriction': 'no_right_turn'}, [('from', 'way', 105), ('via', 'node', 10), ('to', 'way', 110)]),
+    (1002, {'type': 'restriction', 'restriction': 'only_straight_on'}, [('from', 'way', 103), ('via', 'node', 8), ('to', 'way', 104)]),
+    # 経由の節点 2 は way 101 の途中なので使わない
+    (1003, {'type': 'restriction', 'restriction': 'no_left_turn'}, [('from', 'way', 101), ('via', 'node', 2), ('to', 'way', 102)]),
+    # 二輪は除外
+    (1004, {'type': 'restriction', 'restriction': 'no_u_turn', 'except': 'bicycle;motorcycle'}, [('from', 'way', 110), ('via', 'node', 10), ('to', 'way', 110)]),
+    # 範囲の外の way
+    (1005, {'type': 'restriction', 'restriction': 'no_left_turn'}, [('from', 'way', 108), ('via', 'node', 90), ('to', 'way', 108)]),
+    (1006, {'type': 'restriction', 'restriction:motorcycle': 'no_u_turn'}, [('from', 'way', 110), ('via', 'node', 10), ('to', 'way', 110)]),
+]
 
 
 def write_osm(path):
@@ -52,6 +64,13 @@ def write_osm(path):
             for k, v in tags.items():
                 f.write("<tag k='%s' v='%s'/>" % (k, v))
             f.write('</way>\n')
+        for rid, tags, members in RELS:
+            f.write("<relation id='%d' version='1'>" % rid)
+            for role, typ, ref in members:
+                f.write("<member type='%s' ref='%d' role='%s'/>" % (typ, ref, role))
+            for k, v in tags.items():
+                f.write("<tag k='%s' v='%s'/>" % (k, v))
+            f.write('</relation>\n')
         f.write('</osm>\n')
 
 
@@ -67,6 +86,8 @@ class GraphTest(unittest.TestCase):
         assert rc == 0
         with open(os.path.join(out, 'graph.json')) as f:
             cls.info = json.load(f)
+        with open(os.path.join(out, 'turns.json')) as f:
+            cls.turns = json.load(f)
         cls.g = {}
         for part in ('core', 'shape'):
             fi = cls.info['files'][part]
@@ -151,6 +172,33 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(bg.access_bits({'motorroad': 'yes', 'moped': 'yes'}, 'trunk'), gf.F_MOTO)
         self.assertEqual(bg.access_bits({'motorcycle': 'no'}, 'primary'), gf.F_MOPED)
         self.assertEqual(bg.access_bits({'service': 'driveway'}, 'service'), 0)
+
+    def node_of(self, nid):
+        lat, lon = self.p(nid)
+        g = self.g
+        return [i for i in range(len(g['node_lon'])) if g['node_lat'][i] == lat and g['node_lon'][i] == lon][0]
+
+    def seg_between(self, a, b):
+        """節点 a・b を結ぶ区間の番号"""
+        g = self.g
+        u, v = self.node_of(a), self.node_of(b)
+        for x in range(len(g['node_lon'])):
+            for k in range(g['csr_offset'][x], g['csr_offset'][x + 1]):
+                if {x, int(g['edge_to'][k])} == {u, v}:
+                    return int(g['edge_seg'][k])
+        raise AssertionError((a, b))
+
+    def test_turns(self):
+        self.assertEqual(self.turns['source']['graph_core_sha256'], self.info['files']['core']['sha256_gz'])
+        want = sorted([
+            [self.node_of(10), self.seg_between(9, 10), self.seg_between(10, 16), 0],   # 1001 右折禁止
+            [self.node_of(8), self.seg_between(7, 8), self.seg_between(8, 9), 1],       # 1002 直進のみ
+            [self.node_of(10), self.seg_between(10, 16), self.seg_between(10, 16), 0],  # 1006 二輪の U ターン禁止
+        ])
+        self.assertEqual(self.turns['turns'], want)
+        st = self.info['turns']
+        self.assertEqual(st['relations'], 5)  # 1004（二輪は除外）は読まない
+        self.assertEqual((st['used'], st['not_end'], st['no_way']), (3, 1, 1))
 
     def test_excluded(self):
         lats = set(self.g['node_lat'].tolist())

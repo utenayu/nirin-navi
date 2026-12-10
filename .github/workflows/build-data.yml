@@ -124,6 +124,11 @@ jobs:
           NAME="$(basename "$REGION")"
           python -u pipeline/build_names.py "data/osm/$NAME.osm.pbf" out/names --bbox "$BBOX"
 
+      - name: コンビニとガソリンスタンドの一覧を作る（OSM）
+        run: |
+          NAME="$(basename "$REGION")"
+          python -u pipeline/build_pois.py "data/osm/$NAME.osm.pbf" out/pois --bbox "$BBOX"
+
       - name: 結果をまとめる
         run: |
           python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
@@ -154,6 +159,13 @@ jobs:
           nm = json.load(open('out/names/names.json'))
           print('## 名前（OSM）')
           print('- %d 件・%.2f MB' % (len(nm['items']), os.path.getsize('out/names/names.json') / 1e6))
+          po = json.load(open('out/pois/pois.json'))
+          print('## コンビニ・ガソリンスタンド（OSM）')
+          for k, name in enumerate(po['kinds']):
+              print('- %s: %d 件' % (name, sum(1 for it in po['items'] if it[0] == k)))
+          tu = json.load(open('out/graph/turns.json'))
+          print('## 曲がる向きの規制（OSM）')
+          print('- %d 件（直進のみ等 %d）' % (len(tu['turns']), sum(1 for t in tu['turns'] if t[3])))
           EOF
           cat "$GITHUB_STEP_SUMMARY"
 
@@ -166,4 +178,5 @@ jobs:
             out/alerts
             out/address
             out/names
+            out/pois
           retention-days: 30
