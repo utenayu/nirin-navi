@@ -6,5 +6,9 @@
   "compatibility_date": "2026-12-01",
   "assets": {
     "directory": "./dist"
+  },
+  // 公開の前に、dist のデータが公開中と同じ版か（データを替えるのは毎月の自動更新の GO2_NEW_DATA=1 だけ）を確かめる
+  "build": {
+    "command": "node scripts/deploy_guard.mjs"
   }
 }

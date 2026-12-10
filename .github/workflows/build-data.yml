@@ -244,6 +244,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GO2_NEW_DATA: '1'   # web/scripts/deploy_guard.mjs（wrangler の build.command）にデータの版を替えてよいと伝える
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             echo "::warning::CLOUDFLARE_API_TOKEN が secret に無いので公開しません（データとアプリの組み立てまで）"
