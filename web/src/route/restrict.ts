@@ -18,16 +18,22 @@ export interface Blocked {
   edges: number; // 通れなくした辺の数
 }
 
-/** 区分の印（F_MOPED など）と時刻で効く規制から、通れない辺の表を作る。 */
-export function blockedEdges(g: Graph, seg: SegmentsJson, clsMask: number, now: Date): Blocked {
+/** 区間ごとの通れない向き（1 = 形の順が通れない・2 = 逆順が通れない・3 = 両方）。区分と時刻で効く規制だけ。 */
+export function segmentBits(seg: SegmentsJson, clsMask: number, now: Date): Uint8Array {
   const active = seg.rules.map((r) => ruleApplies(r, clsMask, now));
-  // 区間ごとに、1 = 形の順が通れない・2 = 逆順が通れない
   let nSeg = 0;
   for (const [s] of seg.oneway) nSeg = Math.max(nSeg, s + 1);
   for (const [s] of seg.closure) nSeg = Math.max(nSeg, s + 1);
   const segBits = new Uint8Array(nSeg);
   for (const [s, sign, rid] of seg.oneway) if (active[rid]) segBits[s] |= sign > 0 ? 1 : 2;
   for (const [s, rid] of seg.closure) if (active[rid]) segBits[s] |= 3;
+  return segBits;
+}
+
+/** 区分の印（F_MOPED など）と時刻で効く規制から、通れない辺の表を作る。 */
+export function blockedEdges(g: Graph, seg: SegmentsJson, clsMask: number, now: Date): Blocked {
+  const segBits = segmentBits(seg, clsMask, now);
+  const nSeg = segBits.length;
   const { edgeSeg, edgeFlags } = g;
   const blocked = new Uint8Array(edgeSeg.length);
   let edges = 0;

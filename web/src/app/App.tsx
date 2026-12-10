@@ -9,10 +9,11 @@ import { AlertStore } from '../alerts/store.ts';
 import { evaluate, type Evaluation } from '../alerts/engine.ts';
 import { Announcer } from '../alerts/announcer.ts';
 import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
-import { simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
+import { simPathAlongOneway, simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, type VehicleClass } from '../route/astar.ts';
 import { Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
-import { blockedEdges, type SegmentsJson } from '../route/restrict.ts';
+import { blockedEdges, segmentBits, type SegmentsJson } from '../route/restrict.ts';
+import { RoadMatcher, type Match } from '../alerts/roadmatch.ts';
 import { RouteService, type LonLat, type Plan } from '../route/service.ts';
 import { GuidePanel } from './GuidePanel.tsx';
 import {
@@ -35,10 +36,12 @@ const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
 const FOLLOW_ZOOM = 16;
 // 模擬走行（室内での確かめ用）: ?sim=1 は一時停止へ近づく、?sim=2 は制限速度の区間を制限より速く走る、
 // ?sim=3 は経路に沿って走る（目的地が無ければ名古屋城）。&off=1 で最初の右左折を曲がらずに直進して探し直しを確かめる。
+// &free=1 で同じ道筋を案内なしで走る。?sim=4 は近くの一方通行を禁止の向きに走る（逆走の警告を確かめる）。
 // &x=2 で 2 倍の速さで進める（1 秒ごとの位置を 0.5 秒ごとに出す）
 const PARAMS = new URLSearchParams(location.search);
 const SIM = PARAMS.get('sim');
 const SIM_OFF = PARAMS.get('off') === '1';
+const SIM_FREE = PARAMS.get('free') === '1'; // ?sim=3&free=1: 同じ道筋を案内なしで走る（逆走・進入禁止の誤報を確かめる）
 const SIM_X = Math.min(8, Math.max(0.5, Number(PARAMS.get('x')) || 1));
 const SIM_DEST = { lon: 136.89925, lat: 35.18405, label: '名古屋城' };
 const REROUTE_MS = 8000; // 探し直しの間をこれだけ空ける
@@ -62,6 +65,9 @@ declare global {
       maneuvers?: Maneuver[];
       twostep?: { sure: number; maybe: number; mismatched: number };
       restrict?: { edges: number } | null;
+      road?: Match | null;
+      matcherMs?: number;
+      matcherBlockMs?: number;
       reroutes?: number;
     };
   }
@@ -167,6 +173,11 @@ export function App() {
   const segments = useRef<Promise<SegmentsJson | null> | null>(null);
   const planRestricted = useRef(false); // 今の経路は JARTIC の一方通行・通行止めを避けて探したか
   const onRoute = useRef(false); // 案内中で、経路の上を走っているか
+  // 道路網で今の区間を見分ける（逆走・進入禁止の判定。走り始めたら裏で用意する）
+  const matcher = useRef<RoadMatcher | null>(null);
+  const matcherStarted = useRef(false);
+  const segsRef = useRef<SegmentsJson | null>(null);
+  const bitsRef = useRef<{ bits: Uint8Array; cls: VehicleClass; at: number } | null>(null);
   const gps = useGps();
   const wake = useWakeLock();
   const fix = fixOf(gps.state);
@@ -304,12 +315,26 @@ export function App() {
     if (!alertStore || !fix || !started) return;
     const { ready: cells, pending } = alertStore.around(fix.lon, fix.lat);
     if (pending) void pending.then(() => setCellTick((t) => t + 1));
+    // 道路網の見分けが用意できていれば、逆走・進入禁止は区間の規制から決める（規制の表は区分が変わったときと 1 分ごとに作り直す）
+    let road: ReturnType<RoadMatcher['alerts']> | null = null;
+    const rm = matcher.current;
+    const segs = segsRef.current;
+    if (rm && segs) {
+      const nowMs = Date.now();
+      if (!bitsRef.current || bitsRef.current.cls !== cls || nowMs - bitsRef.current.at > 60000) {
+        bitsRef.current = { bits: segmentBits(segs, CLASS_RULES[cls].mask, new Date()), cls, at: nowMs };
+      }
+      const m = rm.match(fix.lon, fix.lat, fix.heading, fix.accuracy);
+      road = rm.alerts(m, bitsRef.current.bits);
+      if (window.__nv) window.__nv.road = m;
+    }
     let ev = evaluate(
       cells,
       alertStore.rules,
       { lon: fix.lon, lat: fix.lat, heading: fix.heading, speedKmh: fix.speedKmh },
       CLASS_RULES[cls].mask,
       new Date(),
+      road,
     );
     // 案内中に経路の上を走っているときは、逆走・進入禁止を出さない。経路は同じ規制を避けて探しているので、
     // 出るのは中央分離帯の向こうの車線など、隣の道の線を拾った誤り（2026-12-10 の模擬走行で確認）
@@ -377,6 +402,36 @@ export function App() {
     }
     return segments.current;
   };
+
+  // 走り始めたら、道路網・線の形・規制の区間を裏で読み、今の区間を見分ける索引を作る（読めなければ線の判定のまま）
+  useEffect(() => {
+    if (!started || matcherStarted.current) return;
+    matcherStarted.current = true;
+    void (async () => {
+      try {
+        const svc = await getRouter();
+        const segs = await getSegments(svc);
+        if (!segs) return;
+        await svc.loadShape();
+        const rm = await RoadMatcher.create(svc.graph);
+        matcher.current = rm;
+        segsRef.current = segs;
+        if (window.__nv) {
+          window.__nv.matcherMs = Math.round(rm.buildStats.totalMs);
+          window.__nv.matcherBlockMs = Math.round(rm.buildStats.maxBlockMs);
+        }
+      } catch (err) {
+        console.warn('道路網の見分けを用意できません（線の判定で続けます）', err);
+        matcherStarted.current = false;
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 走り始めたときに 1 回
+  }, [started]);
+
+  // 区分を変えたら、前に見分けた区間を忘れる（通れる道が変わる）
+  useEffect(() => {
+    matcher.current?.reset();
+  }, [cls]);
 
   const chooseDest = (d: Dest) => {
     const map = mapRef.current;
@@ -518,7 +573,9 @@ export function App() {
     if (deviate && svc) {
       at = maneuvers(svc.graph, p, cls).find((m) => (m.kind === 'right' || m.kind === 'left') && m.at > 300)?.at;
     }
-    gps.startSim(simPathAlongRoute(p.coords, cls === 'moped' ? 30 : 40, at), 1000 / SIM_X, false);
+    // 案内なし（free）は、地図の中心から最初の交差点までの道でない直線を走らない
+    const coords = SIM_FREE ? p.coords.slice(p.nodeAt[0] ?? 0) : p.coords;
+    gps.startSim(simPathAlongRoute(coords, cls === 'moped' ? 30 : 40, at), 1000 / SIM_X, false);
   };
 
   // ?sim=3 で目的地が無ければ名古屋城にする
@@ -576,7 +633,7 @@ export function App() {
     setStarted(true);
     setFollow(true);
     unlockSpeech(
-      plan && dest
+      plan && dest && !(SIM === '3' && SIM_FREE)
         ? `${CLASS_RULES[cls].label}で、${dest.label}まで案内します。およそ${formatDuration(plan.seconds)}です`
         : `${CLASS_RULES[cls].label}で案内を始めます`,
     );
@@ -600,6 +657,7 @@ export function App() {
         }
       }
       startRouteSim(p, SIM_OFF);
+      if (SIM_FREE) setDest(null);
     } else if (SIM && alertStore) {
       // 名古屋駅のまわりの升がそろうのを待ってから道筋を作る
       let a = alertStore.around(START[0], START[1]);
@@ -610,7 +668,9 @@ export function App() {
       gps.startSim(
         SIM === '2'
           ? simPathAlongSpeed(a.ready, alertStore.rules, CLASS_RULES[cls].mask, START[0], START[1])
-          : simPathToStop(a.ready, START[0], START[1]),
+          : SIM === '4'
+            ? simPathAlongOneway(a.ready, alertStore.rules, CLASS_RULES[cls].mask, START[0], START[1])
+            : simPathToStop(a.ready, START[0], START[1]),
       );
     } else {
       gps.start();

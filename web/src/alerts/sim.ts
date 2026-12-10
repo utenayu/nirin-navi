@@ -112,3 +112,33 @@ export function simPathAlongRoute(
   }
   return out;
 }
+
+// ?sim=4: 指定した地点の近くで、今の区分に効く一方通行の区間（100 m 以上）を選び、禁止の向きに時速 25 km で走る
+// （本当の逆走に気づくかを確かめる）。線は禁止の向きの順に並んでいる。
+export function simPathAlongOneway(
+  cells: Cell[],
+  rules: Rule[],
+  cls: number,
+  lon: number,
+  lat: number,
+  now = new Date(),
+): SimPoint[] {
+  const kx = 111320 * Math.cos((lat * Math.PI) / 180);
+  const ky = 110574;
+  let best: number[] | null = null;
+  let bestD = Infinity;
+  for (const c of cells) {
+    for (const [rid, flat] of c.ow) {
+      if (!ruleApplies(rules[rid], cls, now)) continue;
+      let len = 0;
+      for (let i = 2; i < flat.length; i += 2) len += Math.hypot((flat[i] - flat[i - 2]) * kx, (flat[i + 1] - flat[i - 1]) * ky);
+      if (len < 100) continue;
+      const d = Math.hypot((flat[0] - lon) * kx, (flat[1] - lat) * ky);
+      if (d < bestD) [bestD, best] = [d, flat];
+    }
+  }
+  if (!best) return [];
+  const coords: [number, number][] = [];
+  for (let i = 0; i < best.length; i += 2) coords.push([best[i], best[i + 1]]);
+  return simPathAlongRoute(coords, 25);
+}

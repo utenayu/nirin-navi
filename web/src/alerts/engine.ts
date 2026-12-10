@@ -200,7 +200,11 @@ export const LIMITS = {
   twoStepLateral: 20,
 };
 
-export function evaluate(cells: Cell[], rules: Rule[], pos: Position, cls: number, now: Date): Evaluation {
+/**
+ * 今の位置の警告を決める。road は道路網で見分けた逆走・進入禁止（roadmatch.ts）。渡されたときは、
+ * 一方通行の線との距離で決める判定（中央分離帯の反対車線を拾うことがある）の代わりに使う。
+ */
+export function evaluate(cells: Cell[], rules: Rule[], pos: Position, cls: number, now: Date, road?: Alert[] | null): Evaluation {
   const L = local(pos.lon, pos.lat);
   const cosLim = Math.cos((LIMITS.angle * Math.PI) / 180);
   const moving = pos.heading !== null;
@@ -231,8 +235,8 @@ export function evaluate(cells: Cell[], rules: Rule[], pos: Position, cls: numbe
       if (angleDiff(brg, pos.heading!) > LIMITS.angle) continue;
       alerts.push({ id: `stop:${lon},${lat}`, kind: 'stop', dist: a.along });
     }
-    // 一方通行: 禁止の向きに走っている／その入口が前方にある
-    for (const [rid, flat] of c.ow) {
+    // 一方通行: 禁止の向きに走っている／その入口が前方にある（道路網で見分けたときは下で足す）
+    for (const [rid, flat] of road ? [] : c.ow) {
       const n = nearLine(L, flat);
       if (!n) continue;
       if (n.dist > LIMITS.noEntryAhead + 20) continue;
@@ -287,6 +291,7 @@ export function evaluate(cells: Cell[], rules: Rule[], pos: Position, cls: numbe
       }
     }
   }
+  if (road && moving) alerts.push(...road);
   alerts.sort((a, b) => PRIORITY[a.kind] - PRIORITY[b.kind] || a.dist - b.dist);
   // 同じものは 1 つに
   const seen = new Set<string>();
