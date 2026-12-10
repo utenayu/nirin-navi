@@ -26,7 +26,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from graph_format import CLASS_SHIFT, F_REVERSED, HIGHWAY_CLASS, MAGIC  # noqa: E402
+from graph_format import CLASS_SHIFT, F_MOTORWAY, F_REVERSED, HIGHWAY_CLASS, MAGIC  # noqa: E402
 
 MOPED, SMALL, MOTO = 1, 2, 4
 ALL = MOPED | SMALL | MOTO
@@ -261,6 +261,9 @@ class Graph:
         self.seg_v[seg[rev]] = frm[rev]
         self.seg_cls = np.zeros(nseg, np.int64)
         self.seg_cls[seg] = (core['edge_flags'].astype(np.int64) >> CLASS_SHIFT) & 15
+        # 高速道路・自動車専用道路の区間（アプリの F_MOTORWAY と同じ。motorroad=yes の一般の種別も入る）
+        self.seg_mw = np.zeros(nseg, bool)
+        self.seg_mw[seg] = (core['edge_flags'] & F_MOTORWAY) != 0
         # 通れる向き: 1=形の順 2=逆順
         self.seg_dirs = np.zeros(nseg, np.int64)
         np.bitwise_or.at(self.seg_dirs, seg, np.where(rev, 2, 1))
@@ -341,6 +344,7 @@ def point_to_pieces(g, ids, x, y):
 
 
 MOTORWAY_CLS = {HIGHWAY_CLASS['motorway'], HIGHWAY_CLASS['motorway_link']}
+LINE_NO_MOTORWAY = ('11', '5')  # 高速に当てない線の種別（一方通行・通行止め）
 
 
 def match_point(g, x, y, maxd, exclude_cls=MOTORWAY_CLS):
@@ -382,8 +386,10 @@ def densify(xs, ys, step):
     return np.array(px), np.array(py), np.array(tx), np.array(ty)
 
 
-def match_line(g, xs, ys, step=5.0, maxd=15.0, max_angle=35.0):
-    """線を道路網の区間に合わせる。
+def match_line(g, xs, ys, step=5.0, maxd=15.0, max_angle=35.0, no_motorway=False):
+    """線を道路網の区間に合わせる。no_motorway なら高速道路・自動車専用道路の区間には当てない
+    （一般道の一方通行・通行止めが、真上の高架の高速に当たって高速を止めない。2026-12-11 の模擬走行で、
+    新堀川沿いの一方通行が名古屋高速 3 号大高線を止め、高速の辺 74 本が通れない扱いだった）。
     戻り値: (区間ごとの {seg: (当たった点の数, 向きの和)}, 点の数, 当たった点の数)
     向きの和が正なら線は区間の形の順と同じ向き。
     点を索引の升ごとにまとめ、その升とまわりの升の小片だけと比べる（長い線でも表が大きくならない）。"""
@@ -412,6 +418,10 @@ def match_line(g, xs, ys, step=5.0, maxd=15.0, max_angle=35.0):
         if not ids:
             continue
         ids = np.unique(np.concatenate(ids))
+        if no_motorway:
+            ids = ids[~g.seg_mw[g.p_seg[ids]]]
+            if len(ids) == 0:
+                continue
         x1p, y1p, x2p, y2p = g.p_x1[ids], g.p_y1[ids], g.p_x2[ids], g.p_y2[ids]
         dx, dy = x2p - x1p, y2p - y1p
         L = np.hypot(dx, dy)
@@ -515,10 +525,12 @@ def build(rows, g, log=lambda *a: print(*a, flush=True)):
             lon = np.array([p[0] for p in pts])
             lat = np.array([p[1] for p in pts])
             xs, ys = g.proj.xy(lon, lat)
-            hits, n, m = match_line(g, xs, ys)
+            # 一方通行・通行止めは一般道の規制なので高速には当てない（高架の下の道と取り違えない）
+            hits, n, m = match_line(g, xs, ys, no_motorway=kind in LINE_NO_MOTORWAY)
             line_cov[KINDS[kind]].append(m / n if n else 0.0)
             segs = accept_segments(g, hits)
             stats['照合した区間:' + KINDS[kind]] += len(segs)
+            stats['高速の区間に当たった:' + KINDS[kind]] += int(g.seg_mw[list(segs)].sum()) if segs else 0
             if not segs:
                 stats['照合できない線:' + KINDS[kind]] += 1
                 continue

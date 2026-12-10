@@ -1,7 +1,7 @@
 // 取締りの対象エリアの判定（src/alerts/police.ts）の試験。原点（経度 137・緯度 35）のまわりに m 単位で置く。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { inWindows, jstDate, PoliceAnnouncer, PoliceIndex, policeBadge, policePhrase, type PoliceJson } from '../src/alerts/police.ts';
+import { inWindows, jstDate, pickPolice, PoliceAnnouncer, PoliceIndex, policeBadge, policeBadgeLines, policePhrase, type PoliceJson } from '../src/alerts/police.ts';
 
 const LON0 = 137;
 const LAT0 = 35;
@@ -67,7 +67,7 @@ test('重点取締時間帯（日をまたぐ時間帯も）と、日本時間�
 test('入ったときだけ話し、出て 2 分たてばまた話す。同じ回は 2 つまで', () => {
   const a = new PoliceAnnouncer();
   const inside = P.hits(...ll(0, 0), at(16));
-  assert.deepEqual(a.update(inside, 0), ['速度取締りの重点路線です。制限速度は60キロ。今は重点取締りの時間帯です']);
+  assert.deepEqual(a.update(inside, 0), ['甲線は、速度取締りの重点路線です。制限速度は60キロ。今は重点取締りの時間帯です']);
   assert.deepEqual(a.update(inside, 1000), [], '中にいる間は話さない');
   assert.deepEqual(a.update([], 2000), []);
   assert.deepEqual(a.update(inside, 60000), [], '1 分で戻ってもまだ話さない');
@@ -77,14 +77,56 @@ test('入ったときだけ話し、出て 2 分たてばまた話す。同じ�
   const b = new PoliceAnnouncer();
   assert.deepEqual(b.update(city, 0), [
     '今日は、江南市内の国道1号で、可搬式オービスの実施予定があります',
-    '速度取締りの重点エリアです。制限速度は30キロ。登下校の時間帯は特に注意してください',
+    '市道は、速度取締りの重点エリアです。制限速度は30キロ。登下校の時間帯は特に注意してください',
   ]);
 });
 
 test('時間外の言葉とマークの文', () => {
   const h = P.hits(...ll(0, 0), at(10))[0];
-  assert.equal(policePhrase(h), '速度取締りの重点路線です。制限速度は60キロ。重点の時間は、15時から17時です');
-  assert.equal(policeBadge(h), '取締り重点 60km/h 15:00-17:00');
+  assert.equal(policePhrase(h), '甲線は、速度取締りの重点路線です。制限速度は60キロ。重点の時間は、15時から17時です');
+  assert.equal(policeBadge(h), '取締り重点 甲線 60km/h 15:00-17:00');
+  // 今の道の制限速度が分かるときは、札も言葉も道路の標識の値にそろえる（札と標識の数を食い違わせない）
+  assert.deepEqual(policeBadgeLines(h, 50), ['取締り重点 甲線', '50km/h 15:00-17:00']);
+  assert.equal(policePhrase(h, 50), '甲線は、速度取締りの重点路線です。制限速度は50キロ。重点の時間は、15時から17時です');
   const k = P.hits(...ll(2500, 2500), at(10)).find((x) => x.item.t === '可搬')!;
   assert.equal(policeBadge(k), '可搬式オービス予定 江南市内 国道1号');
+});
+
+test('線の項目は進む向きに沿うときだけ（交差点で横切る路線は拾わない）', () => {
+  const here = ll(0, 10); // 東西の甲線から 10 m
+  const road = (heading: number | null) => ({ motorway: null, canMotorway: true, heading });
+  assert.deepEqual(ids(P.hits(...here, at(10), road(90))), [0], '東へ（線に沿う）');
+  assert.deepEqual(ids(P.hits(...here, at(10), road(250))), [0], '西南西へ（20 度ずれ・逆向きでも沿う）');
+  assert.deepEqual(ids(P.hits(...here, at(10), road(0))), [], '北へ（横切る）');
+  assert.deepEqual(ids(P.hits(...here, at(10), road(140))), [], '50 度ずれ');
+  assert.deepEqual(ids(P.hits(...here, at(10), road(null))), [0], '向きが分からないときは絞らない');
+  assert.equal(Math.round(P.hits(...here, at(10), road(90))[0].dist ?? -1), 10, '線までの距離');
+});
+
+test('知らせるのは今の道に合う 1 件だけ: 線 → 可搬式 → 速度の合うエリア・円', () => {
+  const d: PoliceJson = {
+    version: 't',
+    source: [],
+    areas: [{ name: '市', rings: [[...e5(-1000, -1000), ...e5(1000, -1000), ...e5(1000, 1000), ...e5(-1000, 1000), ...e5(-1000, -1000)]] }],
+    items: [
+      { t: '指針', st: '甲', route: '甲線', where: '', kmh: '60', time: [[1500, 1700]], school: false, lines: [[...e5(-500, 0), ...e5(500, 0)]] },
+      { t: '指針', st: '乙', route: '乙線', where: '', kmh: '40', time: null, school: false, zone: [...e5(0, 0), 500] as [number, number, number] },
+      { t: '指針', st: '丙', route: '丙線', where: '', kmh: '50', time: null, school: false, zone: [...e5(0, 0), 500] as [number, number, number] },
+      { t: '可搬', st: '', route: '', where: '市内', kmh: '', time: null, school: false, date: '2026-12-11', areas: [0] },
+    ],
+  };
+  const Q = new PoliceIndex(d);
+  const road = (heading: number) => ({ motorway: null, canMotorway: true, heading });
+  const along = Q.hits(...ll(0, 5), at(10), road(90));
+  assert.deepEqual(ids(along), [0, 1, 2, 3], '4 つとも当たる');
+  assert.equal(pickPolice(along, 50)?.i, 0, '沿っている線の項目');
+  const cross = Q.hits(...ll(0, 5), at(10), road(0)); // 甲線を横切る
+  assert.deepEqual(ids(cross), [1, 2, 3]);
+  assert.equal(pickPolice(cross, 50)?.i, 3, '線が無ければ今日の可搬式');
+  const zones = cross.filter((h) => h.item.t !== '可搬');
+  assert.equal(pickPolice(zones, 50)?.i, 2, '今の道が 50 キロなら 50 の項目（丙線）');
+  assert.equal(pickPolice(zones, 40)?.i, 1, '40 キロなら 40 の項目（乙線）');
+  assert.equal(pickPolice(zones, 60), null, '速度の合う項目が無ければ出さない');
+  assert.equal(pickPolice(zones, null)?.i, 1, '制限速度が分からなければ番号の小さい方');
+  assert.equal(pickPolice([], 50), null);
 });

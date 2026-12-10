@@ -36,7 +36,7 @@ import {
   type DataChoice, type DataCurrent, type SavedData, type SaveProgress,
 } from './dataver.ts';
 import { updater } from './updates.ts';
-import { jstDate, PoliceAnnouncer, policeBadge, PoliceIndex, type PoliceHit, type PoliceJson } from '../alerts/police.ts';
+import { jstDate, PoliceAnnouncer, policeBadge, policeBadgeLines, PoliceIndex, pickPolice, type PoliceHit, type PoliceJson } from '../alerts/police.ts';
 import { addPoliceLayers, policeToGeoJSON, setPoliceData, setPoliceVisible } from '../map/police.ts';
 
 setWorkerUrl(workerUrl);
@@ -607,10 +607,15 @@ export function App({ data }: { data: DataChoice }) {
       const hits = pi.hits(fix.lon, fix.lat, nowD, {
         motorway: roadSeg !== null && matcher.current ? matcher.current.isMotorway(roadSeg) : null,
         canMotorway: cls === 'moto',
+        heading: fix.heading ?? null,
       });
-      setPoliceHits((prev) => (prev.length === hits.length && prev.every((h, i) => h.i === hits[i].i && h.inTime === hits[i].inTime) ? prev : hits));
-      for (const t of policeAnn.current.update(hits, Date.now())) say(t, false);
-      if (window.__nv) window.__nv.policeHits = hits.map((h) => policeBadge(h));
+      // 知らせるのは今走っている道に合う 1 件だけ（札が何枚も出ると地図が見づらい。速度は道路の標識にそろえる）
+      const lim = ev.limitKmh ?? null;
+      const pick = pickPolice(hits, lim);
+      const shown = pick ? [pick] : [];
+      setPoliceHits((prev) => (prev.length === shown.length && prev.every((h, i) => h.i === shown[i].i && h.inTime === shown[i].inTime) ? prev : shown));
+      for (const t of policeAnn.current.update(shown, Date.now(), lim)) say(t, false);
+      if (window.__nv) window.__nv.policeHits = shown.map((h) => policeBadge(h, lim));
     } else setPoliceHits((prev) => (prev.length ? [] : prev));
     if (window.__nv) window.__nv.evaluation = ev;
   }, [alertStore, fix, started, cls, cellTick]);
@@ -1298,16 +1303,21 @@ export function App({ data }: { data: DataChoice }) {
         <div className={`pill gps-${gps.state.kind}`}>{gpsLabel(gps.state)}</div>
         {started &&
           policeOn &&
-          [...policeHits]
-            .sort((a, b) => (a.item.t === b.item.t ? 0 : a.item.t === '可搬' ? -1 : 1))
-            .slice(0, 2)
-            .map((h) => (
+          policeHits.slice(0, 1).map((h) => (
               <div key={h.i} className={`police-badge${h.item.t === '可搬' ? ' kahan' : ''}${h.inTime ? ' now' : ''}`}>
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <rect x="2" y="7" width="14" height="11" rx="2" fill="currentColor" />
                   <path d="M16 10.5 L22 7 L22 18 L16 14.5 Z" fill="currentColor" />
                 </svg>
-                <span>{policeBadge(h)}</span>
+                <span className="police-text">
+                  {policeBadgeLines(h, evaluation?.limitKmh ?? null)
+                    .filter(Boolean)
+                    .map((t, k) => (
+                      <span key={k} className={k ? 'police-sub' : 'police-title'}>
+                        {t}
+                      </span>
+                    ))}
+                </span>
               </div>
             ))}
         {started && (

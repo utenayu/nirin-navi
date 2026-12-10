@@ -294,5 +294,75 @@ class Matching(unittest.TestCase):
         self.assertEqual(res['stats']['信号機:交差点に合わない'], 1)
 
 
+def make_parallel_graph():
+    """一般道（y=0、区間 0）と、その真上を 6 m ずれて並ぶ高架の高速（y=6、区間 1）。どちらも西→東に 200 m。"""
+    proj = J.Proj(137.0, 35.0)
+    pts = {0: (0, 0), 1: (200, 0), 2: (0, 6), 3: (200, 6)}
+    segs = [(0, 1), (2, 3)]
+    shape_lon, shape_lat, first, last = [], [], [], []
+    for u, v in segs:
+        first.append(len(shape_lon))
+        for p in (pts[u], pts[v]):
+            lo, la = proj.lonlat(*p)
+            shape_lon.append(int(round(float(lo) * 1e7)))
+            shape_lat.append(int(round(float(la) * 1e7)))
+        last.append(len(shape_lon) - 1)
+    road = (J.HIGHWAY_CLASS['residential'] << J.CLASS_SHIFT) | 7
+    # 高速は片方向（西→東）だけ。126cc 以上だけ通れる（graph_format の F_MOTO = 4）
+    mw = (J.HIGHWAY_CLASS['motorway'] << J.CLASS_SHIFT) | J.F_MOTORWAY | 4
+    edges = [(0, 1, 0, road), (1, 0, 0, road | J.F_REVERSED), (2, 3, 1, mw)]
+    edges.sort(key=lambda e: e[0])
+    n = 4
+    csr = np.zeros(n + 1, np.uint32)
+    for e in edges:
+        csr[e[0] + 1] += 1
+    csr = np.cumsum(csr).astype(np.uint32)
+    core = {
+        'node_lon': np.array([int(round(float(proj.lonlat(*pts[k])[0]) * 1e7)) for k in range(n)], np.int32),
+        'node_lat': np.array([int(round(float(proj.lonlat(*pts[k])[1]) * 1e7)) for k in range(n)], np.int32),
+        'csr_offset': csr,
+        'edge_to': np.array([e[1] for e in edges], np.uint32),
+        'edge_seg': np.array([e[2] for e in edges], np.uint32),
+        'edge_flags': np.array([e[3] for e in edges], np.uint16),
+    }
+    shape = {'seg_first': np.array(first, np.uint32), 'seg_last': np.array(last, np.uint32),
+             'shape_lon': np.array(shape_lon, np.int32), 'shape_lat': np.array(shape_lat, np.int32)}
+    return J.Graph(core, shape, proj), proj
+
+
+class UnderMotorway(unittest.TestCase):
+    """高架の高速の下の一般道の規制を、高速に当てない（2026-12-11 の模擬走行で見つけた誤り）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.g, cls.proj = make_parallel_graph()
+
+    def line(self, y):
+        pts = [(10, y), (190, y)]
+        return ';'.join('%.7f %.7f' % tuple(float(v) for v in self.proj.lonlat(x, yy)) for x, yy in pts)
+
+    def test_graph_marks_motorway(self):
+        self.assertEqual(list(self.g.seg_mw), [False, True])
+
+    def test_oneway_goes_to_surface_road(self):
+        # 線は高速の方に近い（y=4: 高速まで 2 m・一般道まで 4 m）が、一方通行は一般道（区間 0）に当てる
+        rows = [row('11', coords=self.line(4), dir_code='1', target=[('0', '2400', '9', '1', '', '', '')])]
+        res = J.build(rows, self.g)
+        self.assertEqual([s for s, _, _ in res['oneway']], [0])
+        self.assertEqual(res['stats']['高速の区間に当たった:' + J.KINDS['11']], 0)
+
+    def test_closure_goes_to_surface_road(self):
+        rows = [row('5', coords=self.line(4), target=[('0', '2400', '9', '1', '', '', '')])]
+        res = J.build(rows, self.g)
+        self.assertEqual([s for s, _, _ in res['closures']], [0])
+
+    def test_speed_still_nearest(self):
+        # 最高速度は今までどおりいちばん近い区間（高速の制限速度の規制もあるので外さない）。数は集計に出る
+        rows = [row('112', coords=self.line(4), speed='60', target=[('0', '2400', '9', '', '', '', '')])]
+        res = J.build(rows, self.g)
+        self.assertEqual(sorted(res['speed_seg']), [1])
+        self.assertEqual(res['stats']['高速の区間に当たった:' + J.KINDS['112']], 1)
+
+
 if __name__ == '__main__':
     unittest.main()

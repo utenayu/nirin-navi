@@ -684,6 +684,18 @@ body,
 .police-badge.kahan {
   background: #d0021b;
 }
+/* 札の 2 行: 1 行目は何の知らせか・路線名、2 行目は制限速度と時間帯 */
+.police-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.police-title {
+  font-weight: 700;
+}
+.police-sub {
+  font-size: 14px;
+}
 /* 高速・有料道路の入口・出口・JCT（高速道路の標識の緑） */
 .guide-hw {
   display: inline-flex;
