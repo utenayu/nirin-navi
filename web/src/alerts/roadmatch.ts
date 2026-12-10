@@ -2,7 +2,7 @@
 // 線との距離だけで判定すると、中央分離帯のある道路で反対車線（8〜15 m 隣）の一方通行を拾って誤報が出た
 // （2026-12-10 の模擬走行で確認）。区間は形（shape）で測るので、線の形を読んでから作る。
 
-import { F_REVERSED, type Graph } from '../route/graph.ts';
+import { F_MOTORWAY, F_REVERSED, type Graph } from '../route/graph.ts';
 import type { Alert } from './engine.ts';
 
 const R_EARTH = 6371008.8;
@@ -30,6 +30,7 @@ export class RoadMatcher {
   private segA!: Uint32Array; // 形の順の始めの節点
   private segB!: Uint32Array; // 形の順の終わりの節点
   private osm!: Uint8Array; // 1 = 形の順の辺がある・2 = 逆順の辺がある（OSM で通れる向き）
+  private mway!: Uint8Array; // 1 = 高速道路・自動車専用道路の区間
   private nodeOff!: Uint32Array; // 節点 → その節点に付く区間（＋は始め、－は終わり。区間番号＋1）
   private nodeSegs!: Int32Array;
   private x0 = 0;
@@ -78,11 +79,13 @@ export class RoadMatcher {
     this.segA = new Uint32Array(nSeg);
     this.segB = new Uint32Array(nSeg);
     this.osm = new Uint8Array(nSeg);
+    this.mway = new Uint8Array(nSeg);
     for (let u = 0; u < nNode; u++) {
       if ((u & 8191) === 0) yield;
       for (let e = g.csrOffset[u]; e < g.csrOffset[u + 1]; e++) {
         const s = g.edgeSeg[e];
         const v = g.edgeTo[e];
+        if (g.edgeFlags[e] & F_MOTORWAY) this.mway[s] = 1;
         if (g.edgeFlags[e] & F_REVERSED) {
           this.segA[s] = v;
           this.segB[s] = u;
@@ -202,6 +205,11 @@ export class RoadMatcher {
   }
 
   /** 位置と進む向きから、走っている区間を見分ける。止まっている（向きなし）ときは前の結果を使う。 */
+  /** 区間が高速道路・自動車専用道路か（高架の下の一般道と見分ける）。 */
+  isMotorway(seg: number): boolean {
+    return this.mway[seg] === 1;
+  }
+
   match(lon: number, lat: number, heading: number | null, accuracy: number): Match | null {
     if (heading === null) return this.prev;
     const g = this.g;

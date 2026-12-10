@@ -17,6 +17,7 @@ import sys
 NEED = [
     'tiles/manifest.json', 'graph/graph.json', 'graph/turns.json', 'alerts/manifest.json', 'alerts/segments.json',
     'alerts/twostep.json', 'alerts/jartic_source.json', 'address/towns.json', 'names/names.json', 'pois/pois.json',
+    'police/police.json',
 ]
 # 前の版より小さくなってよい割合（これより減ったら止める）
 SHRINK = 0.8
@@ -49,6 +50,7 @@ def check(root, prev=None):
         '右左折禁止': len(load(root, 'graph/turns.json')['turns']),
         '名前': len(load(root, 'names/names.json')['items']),
         'コンビニ・ガソリンスタンド': len(load(root, 'pois/pois.json')['items']),
+        '取締りの対象': len(load(root, 'police/police.json')['items']),
         '住所の町字': len(load(root, 'address/towns.json')['towns']),
     }
     for k, v in counts.items():

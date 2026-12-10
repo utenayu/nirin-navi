@@ -138,6 +138,12 @@ jobs:
           NAME="$(basename "$REGION")"
           python -u pipeline/build_pois.py "data/osm/$NAME.osm.pbf" out/pois --bbox "$BBOX"
 
+      # 表（pipeline/police/*.csv）は愛知県警察の PDF から手で作る。可搬式は毎月の表を足す
+      - name: 取締りの重点路線・可搬式オービスの予定の対象エリアを作る（県警の表・OSM・住所）
+        run: |
+          NAME="$(basename "$REGION")"
+          python -u pipeline/build_police.py "data/osm/$NAME.osm.pbf" out/address/towns.json out/police --bbox "$BBOX"
+
       - name: 結果をまとめる
         run: |
           python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
@@ -172,6 +178,12 @@ jobs:
           print('## コンビニ・ガソリンスタンド（OSM）')
           for k, name in enumerate(po['kinds']):
               print('- %s: %d 件' % (name, sum(1 for it in po['items'] if it[0] == k)))
+          pl = json.load(open('out/police/police.json'))
+          print('## 取締りの重点路線・可搬式オービスの予定（愛知県警察）')
+          for t in ('指針', '可搬'):
+              its = [it for it in pl['items'] if it['t'] == t]
+              print('- %s: %d 件（線 %d・市区町村 %d・町の円 %d）' % (t, len(its), sum(1 for it in its if 'lines' in it),
+                    sum(1 for it in its if 'areas' in it), sum(1 for it in its if 'zone' in it)))
           tu = json.load(open('out/graph/turns.json'))
           print('## 曲がる向きの規制（OSM）')
           print('- %d 件（直進のみ等 %d）' % (len(tu['turns']), sum(1 for t in tu['turns'] if t[3])))
@@ -188,6 +200,7 @@ jobs:
             out/address
             out/names
             out/pois
+            out/police
           retention-days: 30
 
   # 作ったデータを確かめ、アプリを組み立てて公開先（Cloudflare Workers の静的資料）を更新する

@@ -29,6 +29,8 @@ import {
   type DataChoice, type DataCurrent, type SavedData, type SaveProgress,
 } from './dataver.ts';
 import { updater } from './updates.ts';
+import { jstDate, PoliceAnnouncer, policeBadge, PoliceIndex, type PoliceHit, type PoliceJson } from '../alerts/police.ts';
+import { addPoliceLayers, policeToGeoJSON, setPoliceData, setPoliceVisible } from '../map/police.ts';
 
 setWorkerUrl(workerUrl);
 
@@ -49,6 +51,7 @@ const SIM_X = Math.min(8, Math.max(0.5, Number(PARAMS.get('x')) || 1));
 const SIM_DEST = { lon: 136.89925, lat: 35.18405, label: '名古屋城' };
 const REROUTE_MS = 8000; // 探し直しの間をこれだけ空ける
 const CLASS_KEY = 'nirin-navi:class';
+const POLICE_KEY = 'go2:police'; // 取締りの重点路線・可搬式オービスの予定を知らせるか（'0' で知らせない）
 const POI_KEY = 'go2:pois'; // コンビニ・ガソリンスタンド・速度取締機の印を出すか（'0' で出さない。走行中の速度取締機の知らせは出す）
 const OPEN_ZOOM = 15; // 開いて現在地が取れたときの拡大率
 const CLASSES: VehicleClass[] = ['moped', 'small', 'moto'];
@@ -78,6 +81,8 @@ declare global {
       turns?: { rules: number; mismatched: boolean } | null;
       pois?: number;
       cameras?: number;
+      police?: number;
+      policeHits?: string[];
     };
   }
 }
@@ -184,12 +189,20 @@ export function App({ data }: { data: DataChoice }) {
   const ALERTS_BASE = new URL('alerts/', data.root).href;
   const GRAPH_BASE = new URL('graph/', data.root).href;
   const POIS_URL = new URL('pois/pois.json', data.root).href;
+  const POLICE_URL = new URL('police/police.json', data.root).href;
   const box = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
   const markerRef = useRef<Marker | null>(null);
   // 目標の拡大率。追従の動きがボタンの拡大を途中で打ち消さないように覚えておく。
   const zoomTarget = useRef<number | null>(null);
   const announcer = useRef(new Announcer());
+  const police = useRef<PoliceIndex | null>(null);
+  const policeAnn = useRef(new PoliceAnnouncer());
+  const policeDay = useRef('');
+  const [policeOn, setPoliceOn] = useState(() => localStorage.getItem(POLICE_KEY) !== '0');
+  const policeOnRef = useRef(policeOn);
+  policeOnRef.current = policeOn;
+  const [policeHits, setPoliceHits] = useState<PoliceHit[]>([]);
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [alertStore, setAlertStore] = useState<AlertStore | null>(null);
@@ -385,6 +398,17 @@ export function App({ data }: { data: DataChoice }) {
               }
             })
             .catch((err) => console.warn('コンビニ・ガソリンスタンド・速度取締機の印を読めません', err));
+          // 取締りの重点路線・可搬式オービスの予定（読めなければ出さない。古いデータの版には無い）
+          void fetch(POLICE_URL)
+            .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`police.json を取り寄せられません（${r.status}）`))))
+            .then((d: PoliceJson) => {
+              if (!mapRef.current) return;
+              police.current = new PoliceIndex(d);
+              policeDay.current = jstDate(new Date());
+              addPoliceLayers(m, policeToGeoJSON(d, policeDay.current), policeOnRef.current);
+              if (window.__nv) window.__nv.police = d.items.length;
+            })
+            .catch((err) => console.warn('取締りの情報を読めません', err));
           m.on('click', POI_LAYERS[0], (ev) => {
             const f = ev.features?.[0];
             if (!f || f.geometry.type !== 'Point') return;
@@ -501,6 +525,7 @@ export function App({ data }: { data: DataChoice }) {
     if (pending) void pending.then(() => setCellTick((t) => t + 1));
     // 道路網の見分けが用意できていれば、逆走・進入禁止は区間の規制から決める（規制の表は区分が変わったときと 1 分ごとに作り直す）
     let road: ReturnType<RoadMatcher['alerts']> | null = null;
+    let roadSeg: number | null = null; // 照合した区間（取締りの高速・一般道の見分けに使う）
     const rm = matcher.current;
     const segs = segsRef.current;
     if (rm && segs) {
@@ -510,6 +535,7 @@ export function App({ data }: { data: DataChoice }) {
       }
       const m = rm.match(fix.lon, fix.lat, fix.heading, fix.accuracy);
       road = rm.alerts(m, bitsRef.current.bits);
+      roadSeg = m ? m.seg : null;
       if (window.__nv) window.__nv.road = m;
     }
     let ev = evaluate(
@@ -531,6 +557,23 @@ export function App({ data }: { data: DataChoice }) {
     setEvaluation(ev);
     const speeches = announcer.current.update(ev, fix.speedKmh, Date.now());
     for (const s of speeches) say(s.text, s.urgent);
+    // 取締りの重点路線・可搬式オービスの予定: 入ったときに話し、中にいる間はマークを出す
+    const pi = police.current;
+    if (pi && policeOnRef.current) {
+      const nowD = new Date();
+      const day = jstDate(nowD);
+      if (day !== policeDay.current && mapRef.current) {
+        policeDay.current = day; // 日付が変わったら、地図の可搬式の予定を今日の分に
+        setPoliceData(mapRef.current, policeToGeoJSON(pi.data, day));
+      }
+      const hits = pi.hits(fix.lon, fix.lat, nowD, {
+        motorway: roadSeg !== null && matcher.current ? matcher.current.isMotorway(roadSeg) : null,
+        canMotorway: cls === 'moto',
+      });
+      setPoliceHits((prev) => (prev.length === hits.length && prev.every((h, i) => h.i === hits[i].i && h.inTime === hits[i].inTime) ? prev : hits));
+      for (const t of policeAnn.current.update(hits, Date.now())) say(t, false);
+      if (window.__nv) window.__nv.policeHits = hits.map((h) => policeBadge(h));
+    } else setPoliceHits((prev) => (prev.length ? [] : prev));
     if (window.__nv) window.__nv.evaluation = ev;
   }, [alertStore, fix, started, cls, cellTick]);
 
@@ -674,6 +717,12 @@ export function App({ data }: { data: DataChoice }) {
   useEffect(() => {
     if (picking) void storageEstimate().then(setEstimate);
   }, [picking]);
+
+  const togglePolice = (on: boolean) => {
+    setPoliceOn(on);
+    localStorage.setItem(POLICE_KEY, on ? '1' : '0');
+    if (mapRef.current) setPoliceVisible(mapRef.current, on);
+  };
 
   const togglePois = (on: boolean) => {
     setShowPois(on);
@@ -1084,6 +1133,20 @@ export function App({ data }: { data: DataChoice }) {
           )}
         </div>
         <div className={`pill gps-${gps.state.kind}`}>{gpsLabel(gps.state)}</div>
+        {started &&
+          policeOn &&
+          [...policeHits]
+            .sort((a, b) => (a.item.t === b.item.t ? 0 : a.item.t === '可搬' ? -1 : 1))
+            .slice(0, 2)
+            .map((h) => (
+              <div key={h.i} className={`police-badge${h.item.t === '可搬' ? ' kahan' : ''}${h.inTime ? ' now' : ''}`}>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="2" y="7" width="14" height="11" rx="2" fill="currentColor" />
+                  <path d="M16 10.5 L22 7 L22 18 L16 14.5 Z" fill="currentColor" />
+                </svg>
+                <span>{policeBadge(h)}</span>
+              </div>
+            ))}
         {started && (
           <button type="button" className="pill pill-btn" onClick={() => setPicking(true)}>
             {CLASS_RULES[cls].label}
@@ -1288,6 +1351,17 @@ export function App({ data }: { data: DataChoice }) {
           >
             コンビニ・ガソリンスタンド・速度取締機：{showPois ? '表示する' : '表示しない'}
           </button>
+          <button
+            type="button"
+            className={`btn toggle${policeOn ? ' on' : ''}`}
+            aria-pressed={policeOn}
+            onClick={() => togglePolice(!policeOn)}
+          >
+            取締りの重点路線・可搬式オービスの予定：{policeOn ? '知らせる' : '知らせない'}
+          </button>
+          <p className="about">
+            愛知県警察が公表した速度取締指針と可搬式オービスの実施予定から作っています。記載の場所・時間帯以外でも取締りは行われます。
+          </p>
           <p className="sheet-title">アプリ</p>
           <div className="about">
             Go2（ゴーツー）　版 {ver ? ver.built + '（' + ver.app + '）' : '開発用'}
@@ -1351,6 +1425,10 @@ export function App({ data }: { data: DataChoice }) {
               住所: 出典：位置参照情報ダウンロードサービス（国土交通省）（
               <a href="https://nlftp.mlit.go.jp/isj/">https://nlftp.mlit.go.jp/isj/</a>
               ）。「位置参照情報ダウンロードサービス」（国土交通省）をもとに加工して作成
+            </li>
+            <li>
+              取締りの重点路線・可搬式オービスの予定: 愛知県警察「速度取締指針」（各警察署・高速道路交通警察隊）・「可搬式オービス実施予定」を加工して作成。
+              記載の場所・時間帯以外でも取締りは行われます
             </li>
             <li>
               地図の作成: <a href="https://protomaps.com">Protomaps</a>・Planetiler。字体 Noto Sans（SIL OFL）

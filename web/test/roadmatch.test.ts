@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { RoadMatcher } from '../src/alerts/roadmatch.ts';
-import { F_MOPED, F_MOTO, F_REVERSED, F_SMALL, type Graph } from '../src/route/graph.ts';
+import { F_MOPED, F_MOTO, F_MOTORWAY, F_REVERSED, F_SMALL, type Graph } from '../src/route/graph.ts';
 
 const ALL = F_MOPED | F_SMALL | F_MOTO;
 const LON0 = 136.9;
@@ -89,6 +89,13 @@ test('中央分離帯: 自分の車線を走っていれば、反対車線の一
   m = rm.match(ll(12, 100).lon, ll(12, 100).lat, 180, 5);
   assert.equal(m?.seg, 1);
   assert.deepEqual(rm.alerts(m, bits), []);
+});
+
+test('高速の区間の見分け（取締りで高架の上下を取り違えないため）', () => {
+  const g = divided();
+  for (let e = 0; e < g.edgeSeg.length; e++) if (g.edgeSeg[e] === 3) g.edgeFlags[e] |= F_MOTORWAY;
+  const rm = new RoadMatcher(g);
+  assert.deepEqual([0, 1, 2, 3].map((s) => rm.isMotorway(s)), [false, false, false, true]);
 });
 
 test('進入禁止: まっすぐ先の区間が禁止なら出し、横の道だけが禁止なら出さない', () => {

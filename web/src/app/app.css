@@ -635,6 +635,34 @@ body,
   color: #333;
 }
 
+/* 取締りの重点路線（橙）・可搬式オービスの予定（赤）の中にいる間のマーク（速さの下） */
+.police-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 3px solid #fff;
+  border-radius: 12px;
+  background: #e8590c;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.25;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+.police-badge svg {
+  flex: none;
+  width: 26px;
+  height: 26px;
+}
+.police-badge.kahan {
+  background: #d0021b;
+}
+.police-badge.now {
+  outline: 3px solid #ffd400;
+}
+
 /* 地図の印（コンビニ・ガソリンスタンド）を押したとき */
 .poi-sheet .poi-kind {
   margin: 0;
