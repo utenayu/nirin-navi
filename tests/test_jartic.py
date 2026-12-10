@@ -280,6 +280,7 @@ class Matching(unittest.TestCase):
             self.assertEqual(len(cell['stop']), 1)
             self.assertEqual(cell['stop'][0][2], 180)
             self.assertEqual(cell['spd'][0][0], 40)
+            self.assertEqual(cell['spd'][0][3], 0, '一般道の線')
             self.assertEqual(cell['cl'], [])
             with open(os.path.join(d, 'segments.json'), encoding='utf-8') as f:
                 seg = json.load(f)
@@ -294,10 +295,10 @@ class Matching(unittest.TestCase):
         self.assertEqual(res['stats']['信号機:交差点に合わない'], 1)
 
 
-def make_parallel_graph():
-    """一般道（y=0、区間 0）と、その真上を 6 m ずれて並ぶ高架の高速（y=6、区間 1）。どちらも西→東に 200 m。"""
+def make_parallel_graph(gap=6, mw_cls='motorway'):
+    """一般道（y=0、区間 0）と、その真上を gap m ずれて並ぶ高架の高速（y=gap、区間 1）。どちらも西→東に 200 m。"""
     proj = J.Proj(137.0, 35.0)
-    pts = {0: (0, 0), 1: (200, 0), 2: (0, 6), 3: (200, 6)}
+    pts = {0: (0, 0), 1: (200, 0), 2: (0, gap), 3: (200, gap)}
     segs = [(0, 1), (2, 3)]
     shape_lon, shape_lat, first, last = [], [], [], []
     for u, v in segs:
@@ -309,7 +310,7 @@ def make_parallel_graph():
         last.append(len(shape_lon) - 1)
     road = (J.HIGHWAY_CLASS['residential'] << J.CLASS_SHIFT) | 7
     # 高速は片方向（西→東）だけ。126cc 以上だけ通れる（graph_format の F_MOTO = 4）
-    mw = (J.HIGHWAY_CLASS['motorway'] << J.CLASS_SHIFT) | J.F_MOTORWAY | 4
+    mw = (J.HIGHWAY_CLASS[mw_cls] << J.CLASS_SHIFT) | J.F_MOTORWAY | 4
     edges = [(0, 1, 0, road), (1, 0, 0, road | J.F_REVERSED), (2, 3, 1, mw)]
     edges.sort(key=lambda e: e[0])
     n = 4
@@ -362,6 +363,47 @@ class UnderMotorway(unittest.TestCase):
         res = J.build(rows, self.g)
         self.assertEqual(sorted(res['speed_seg']), [1])
         self.assertEqual(res['stats']['高速の区間に当たった:' + J.KINDS['112']], 1)
+        self.assertEqual(res['stats']['最高速度:高速から一般道へ移した線'], 0, '60 キロは高速の規制もありうるので移さない')
+
+    def test_low_speed_moves_to_surface_road(self):
+        # 40 キロの線が高架の方に近くても、一般道によく重なるので一般道（区間 0）の規制にする
+        rows = [row('112', coords=self.line(4), speed='40', target=[('0', '2400', '9', '', '', '', '')])]
+        res = J.build(rows, self.g)
+        self.assertEqual(sorted(res['speed_seg']), [0])
+        self.assertEqual(res['stats']['最高速度:高速から一般道へ移した線'], 1)
+
+    def test_low_speed_on_ramp_stays(self):
+        # 出入口（motorway_link）に当たった 40 キロは当て直さない（ランプ本来の規制を横の一般道へ移さない）
+        g, proj = make_parallel_graph(mw_cls='motorway_link')
+        coords = ';'.join('%.7f %.7f' % tuple(float(v) for v in proj.lonlat(x, 4)) for x in (10, 190))
+        rows = [row('112', coords=coords, speed='40', target=[('0', '2400', '9', '', '', '', '')])]
+        res = J.build(rows, g)
+        self.assertEqual(sorted(res['speed_seg']), [1])
+        self.assertEqual(res['stats']['最高速度:高速から一般道へ移した線'], 0)
+
+    def test_low_speed_on_motorway_only_stays(self):
+        # 一般道から 40 m 離れた高速の上の 40 キロ（料金所の前後など）は高速に残す
+        g, proj = make_parallel_graph(gap=40)
+        coords = ';'.join('%.7f %.7f' % tuple(float(v) for v in proj.lonlat(x, 40)) for x in (10, 190))
+        rows = [row('112', coords=coords, speed='40', target=[('0', '2400', '9', '', '', '', '')])]
+        res = J.build(rows, g)
+        self.assertEqual(sorted(res['speed_seg']), [1])
+        self.assertEqual(res['stats']['最高速度:高速から一般道へ移した線'], 0)
+
+    def test_cells_mark_motorway_speed(self):
+        # 升の速度の線の 4 つ目は高速の線か（アプリが高架の上下で使い分ける）
+        rows = [row('112', coords=self.line(4), speed='60', target=[('0', '2400', '9', '', '', '', '')]),
+                row('112', coords=self.line(1), speed='40', target=[('0', '2400', '9', '', '', '', '')])]
+        res = J.build(rows, self.g)
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            m = J.write_outputs(res, self.g, d, 0.1, {'jartic': 'test'})
+            spd = []
+            for info in m['cells'].values():
+                with open(os.path.join(d, info['file']), encoding='utf-8') as f:
+                    spd += json.load(f)['spd']
+        self.assertEqual(sorted((x[0], x[3]) for x in spd), [(40, 0), (60, 1)])
 
 
 if __name__ == '__main__':

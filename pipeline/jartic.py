@@ -345,6 +345,10 @@ def point_to_pieces(g, ids, x, y):
 
 MOTORWAY_CLS = {HIGHWAY_CLASS['motorway'], HIGHWAY_CLASS['motorway_link']}
 LINE_NO_MOTORWAY = ('11', '5')  # 高速に当てない線の種別（一方通行・通行止め）
+SPEED_SURFACE_MAX = 50   # これ以下の最高速度が高速に当たったら、一般道に当て直せるかを見る（高速の本線は 60 以上が普通）
+SURFACE_COVER = 0.8      # 高速を除いて当て直したとき、線の点のこの割合以上が一般道に重なれば一般道の規制とみる
+# 出入口（*_link）だけに当たった線は当て直さない（ランプは横の一般道と並んで下りるので、ランプの 40 キロを一般道へ移してしまう）
+LINK_CLS = {v for k, v in HIGHWAY_CLASS.items() if k.endswith('_link')}
 
 
 def match_point(g, x, y, maxd, exclude_cls=MOTORWAY_CLS):
@@ -539,6 +543,16 @@ def build(rows, g, log=lambda *a: print(*a, flush=True)):
                 if not v:
                     stats['速度なし'] += 1
                     continue
+                if v <= SPEED_SURFACE_MAX and any(g.seg_mw[s] and g.seg_cls[s] not in LINK_CLS for s in segs):
+                    # 低い制限速度が高速に当たったとき、高速を除いて当て直して一般道によく重なるなら一般道の規制とみる
+                    # （名古屋高速 2 号東山線の下の 50 キロの線などが高架に当たり、高速の上で一般道の速度を出していた）
+                    hits2, n2, m2 = match_line(g, xs, ys, no_motorway=True)
+                    if n2 and m2 / n2 >= SURFACE_COVER:
+                        segs2 = accept_segments(g, hits2)
+                        if segs2:
+                            stats['最高速度:高速から一般道へ移した線'] += 1
+                            segs = segs2
+                stats['最高速度:高速の区間（移した後）'] += int(sum(1 for s in segs if g.seg_mw[s]))
                 rid = rule_id(rule)
                 for s in segs:
                     old = speed_seg.get(s)
@@ -766,7 +780,8 @@ def write_outputs(res, g, out_dir, cell, source):
         if not useful[rid]:
             continue
         lon, lat = seg_coords(g, sg)
-        cells[cell_of(*mid(lon, lat))]['spd'].append([v, rid, flat(lon, lat)])
+        # 4 つ目は高速の線か（アプリは今の道が高速かで使う線を分ける。高架の上下で取り違えない）
+        cells[cell_of(*mid(lon, lat))]['spd'].append([v, rid, flat(lon, lat), 1 if g.seg_mw[sg] else 0])
         counts['最高速度の区間'] += 1
     for sg, sign, rid in res['oneway']:
         if not useful[rid]:

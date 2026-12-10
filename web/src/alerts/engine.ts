@@ -14,7 +14,8 @@ export interface Rule {
 
 export interface Cell {
   stop: [number, number, number][]; // 経度, 緯度, 止まる向き（進む向きの方位）
-  spd: [number, number, number[]][]; // 制限速度, 条件, 線（経度・緯度の並び）
+  // 制限速度, 条件, 線（経度・緯度の並び）, 高速の線なら 1・一般道なら 0（2026-12-11 から。古いデータには無い）
+  spd: [number, number, number[], number?][];
   ow: [number, number[]][]; // 条件, 線（禁止の向きの順）
   cl: [number, string, number[]][]; // 条件, 名前, 線
   ts: [number, number, number[], number[]][]; // 経度, 緯度, 二段階右折になる入り方の向き（確か）, 同（かもしれない）
@@ -229,7 +230,19 @@ export function cameraAlerts(cams: [number, number][], pos: Position): Alert[] {
  * 今の位置の警告を決める。road は道路網で見分けた逆走・進入禁止（roadmatch.ts）。渡されたときは、
  * 一方通行の線との距離で決める判定（中央分離帯の反対車線を拾うことがある）の代わりに使う。
  */
-export function evaluate(cells: Cell[], rules: Rule[], pos: Position, cls: number, now: Date, road?: Alert[] | null): Evaluation {
+/**
+ * onMotorway は道路網の照合で見分けた今の道が高速か（分からなければ null）。分かるときは、制限速度はその種類の線だけを使い、
+ * 高速の上では一般道の一時停止・一方通行・通行止め・二段階右折を出さない（高架の下の道の規制を拾わない。2026-12-11）。
+ */
+export function evaluate(
+  cells: Cell[],
+  rules: Rule[],
+  pos: Position,
+  cls: number,
+  now: Date,
+  road?: Alert[] | null,
+  onMotorway: boolean | null = null,
+): Evaluation {
   const L = local(pos.lon, pos.lat);
   const cosLim = Math.cos((LIMITS.angle * Math.PI) / 180);
   const moving = pos.heading !== null;
@@ -240,7 +253,8 @@ export function evaluate(cells: Cell[], rules: Rule[], pos: Position, cls: numbe
 
   for (const c of cells) {
     // 制限速度: 進む向きとそろった、いちばん近い区間（止まっているときは 8 m 以内）
-    for (const [v, rid, flat] of c.spd) {
+    for (const [v, rid, flat, mw] of c.spd) {
+      if (onMotorway !== null && mw !== undefined && (mw === 1) !== onMotorway) continue;
       const n = nearLine(L, flat);
       if (!n) continue;
       const lim = moving ? LIMITS.onRoad : 8;
@@ -252,7 +266,7 @@ export function evaluate(cells: Cell[], rules: Rule[], pos: Position, cls: numbe
         signDist = n.dist;
       }
     }
-    if (!moving) continue;
+    if (!moving || onMotorway === true) continue;
     // 一時停止: 前方で、止まる向きが進む向きとそろったもの
     for (const [lon, lat, brg] of c.stop) {
       const a = ahead(L, hx, hy, lon, lat);

@@ -135,3 +135,22 @@ test('速度取締機: 進む向きの前方 300 m 以内・横 25 m 以内だ�
   assert.deepEqual(cameraAlerts(cams, pos(0, 0, null)), [], '止まっている（向きが無い）ときは出さない');
   assert.deepEqual(cameraAlerts(cams, pos(0, 0, 180)).length, 1, '南へ進むと後ろの 50 m だけが前方');
 });
+
+test('高架の上下: 今の道が高速か分かるときは、その種類の速度の線だけ。高速の上では一般道の一時停止を出さない', () => {
+  const c = empty();
+  c.spd.push([60, 0, line([-200, 0], [200, 0]), 1]); // 高架の高速 60 km/h
+  c.spd.push([40, 0, line([-200, 4], [200, 4]), 0]); // 真下の一般道 40 km/h（4 m ずれ）
+  const [lon, lat] = ll(50, 4);
+  c.stop.push([lon, lat, 90]); // 一般道の一時停止（東へ進む車が止まる）
+  const at = (onMw: boolean | null) => evaluate([c], [ALWAYS], pos(0, 3, 90), MOTO, NOON, null, onMw);
+  assert.equal(at(true).limitKmh, 60, '高速の上: 一般道の線の方が近くても高速の線');
+  assert.equal(at(false).limitKmh, 40, '一般道の上');
+  assert.equal(at(null).limitKmh, 40, '分からないときは今までどおり近い線');
+  assert.deepEqual(at(true).alerts.map((a) => a.kind), [], '高速の上では一般道の一時停止を出さない');
+  assert.deepEqual(at(false).alerts.map((a) => a.kind), ['stop']);
+  // 古いデータ（印なし）はどちらの道でも使う
+  const old = empty();
+  old.spd.push([50, 0, line([-200, 0], [200, 0])]);
+  assert.equal(evaluate([old], [ALWAYS], pos(0, 1, 90), MOTO, NOON, null, true).limitKmh, 50);
+  assert.equal(evaluate([old], [ALWAYS], pos(0, 1, 90), MOTO, NOON, null, false).limitKmh, 50);
+});

@@ -576,6 +576,8 @@ export function App({ data }: { data: DataChoice }) {
       roadSeg = m ? m.seg : null;
       if (window.__nv) window.__nv.road = m;
     }
+    // 今の道が高速か（高架の上下の道の規制・制限速度を取り違えない。分からなければ null）
+    const onMw = roadSeg !== null && rm ? rm.isMotorway(roadSeg) : null;
     let ev = evaluate(
       cells,
       alertStore.rules,
@@ -583,6 +585,7 @@ export function App({ data }: { data: DataChoice }) {
       CLASS_RULES[cls].mask,
       new Date(),
       road,
+      onMw,
     );
     // 案内中に経路の上を走っているときは、逆走・進入禁止を出さない。経路は同じ規制を避けて探しているので、
     // 出るのは中央分離帯の向こうの車線など、隣の道の線を拾った誤り（2026-12-10 の模擬走行で確認）
@@ -605,7 +608,7 @@ export function App({ data }: { data: DataChoice }) {
         setPoliceData(mapRef.current, policeToGeoJSON(pi.data, day));
       }
       const hits = pi.hits(fix.lon, fix.lat, nowD, {
-        motorway: roadSeg !== null && matcher.current ? matcher.current.isMotorway(roadSeg) : null,
+        motorway: onMw,
         canMotorway: cls === 'moto',
         heading: fix.heading ?? null,
       });
