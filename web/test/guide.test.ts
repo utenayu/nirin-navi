@@ -159,6 +159,52 @@ test('寄る車線: 片側 2 車線以上は「左の車線へ」、進行方向
   assert.ok(said.some((t) => t === 'まもなく、右です'), said.join(' / '));
 });
 
+test('経由地: 区間をつないだ 1 本の経路・経由地の案内と通過・引き継ぎ・つなげない経由地', () => {
+  // 3×3 の格子。左下(0) から 右下(2) を経由して 右上(8) へ。経由地を通るので 0→1→2→5→8 になる
+  const g = grid(3, 3);
+  const svc = new RouteService(g, { nodes: 9, edges: 0, files: {} as never }, 'http://x/');
+  const { plan, failed } = svc.planVia(ll(g, 0), [{ ...ll(g, 2), label: '右下' }], ll(g, 8), { cls: 'moto' });
+  assert.ok(plan);
+  assert.equal(failed, -1);
+  assert.deepEqual(plan.result.nodes, [0, 1, 2, 5, 8]);
+  assert.equal(plan.result.edges.length, plan.result.nodes.length - 1, '節点と辺の数が合う（1 本の経路）');
+  assert.deepEqual(plan.vias, [{ k: 2, label: '右下' }]);
+  const direct = svc.plan(ll(g, 0), ll(g, 8), { cls: 'moto' })!;
+  assert.ok(Math.abs(plan.meters - direct.meters) < 1, `同じ長さの経路（${plan.meters} と ${direct.meters}）`);
+  // 曲がる地点: 経由地（右下）。右下は角で他に行く道が無いので、左折は曲がる地点にならない
+  const items = maneuvers(g, plan, 'moto');
+  assert.deepEqual(items.map((m) => m.kind + (m.name ? `:${m.name}` : '')), ['via:右下', 'arrive']);
+  assert.ok(Math.abs(items[0].at - cumulative(plan.coords)[plan.nodeAt[2]]) < 1e-6);
+  // 走ると「まもなく、経由地、右下です」と「経由地、右下を通過しました」
+  const guide = new Guide(plan, items);
+  const cum = cumulative(plan.coords);
+  const said: string[] = [];
+  let passed = 0;
+  let mid: [number, number] = [0, 0];
+  for (let d = 0; d <= cum[cum.length - 1]; d += 10) {
+    const p = pointAt(plan.coords, cum, d);
+    const r = guide.update(p[0], p[1], 5, 30);
+    said.push(...r.speeches.map((x) => x.text));
+    passed = r.state.viasPassed;
+    if (passed === 1 && mid[0] === 0) mid = p;
+  }
+  assert.ok(said.includes('まもなく、経由地、右下です'), said.join(' / '));
+  assert.equal(said.filter((t) => t === '経由地、右下を通過しました').length, 1, said.join(' / '));
+  assert.equal(passed, 1);
+  // 同じ経路で案内を作り直しても「通過しました」をくり返さない
+  const again = new Guide(plan, maneuvers(g, plan, 'moto'));
+  again.inherit(guide);
+  const r2 = again.update(mid[0], mid[1], 5, 30);
+  assert.equal(r2.state.viasPassed, 1);
+  assert.ok(!r2.speeches.some((x) => x.text.includes('通過')), r2.speeches.map((x) => x.text).join(' / '));
+  // 経由地が道から遠すぎる（近くに節点が無い）→ その区間の番号
+  const far = svc.planVia(ll(g, 0), [{ lon: ll(g, 2).lon + 0.2, lat: ll(g, 2).lat, label: '遠い' }], ll(g, 8), { cls: 'moto' });
+  assert.equal(far.plan, null);
+  assert.equal(far.failed, 0);
+  // 経由地が無ければ plan と同じ
+  assert.deepEqual(svc.planVia(ll(g, 0), [], ll(g, 8), { cls: 'moto' }).plan?.result.nodes, direct.result.nodes);
+});
+
 test('案内: 先の予告・直前・到着・経路から外れた', () => {
   const g = grid(3, 3);
   const svc = new RouteService(g, { nodes: 9, edges: 0, files: {} as never }, 'http://x/');

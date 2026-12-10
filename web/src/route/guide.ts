@@ -6,7 +6,7 @@ import { isHighwayEdge, type MotorwayIndex, type MotorwayProfile } from './motor
 import type { Plan } from './service.ts';
 import { signalNo, signalWord } from './signals.ts';
 
-export type TurnKind = 'right' | 'left' | 'slightRight' | 'slightLeft' | 'uturn' | 'arrive';
+export type TurnKind = 'right' | 'left' | 'slightRight' | 'slightLeft' | 'uturn' | 'arrive' | 'via';
 
 export interface Maneuver {
   at: number; // 経路の始めからの距離（m）
@@ -38,6 +38,7 @@ export const TURN_WORD: Record<TurnKind, string> = {
   slightLeft: '斜め左',
   uturn: 'Uターン',
   arrive: '目的地',
+  via: '経由地',
 };
 
 const R = 6371008.8;
@@ -230,6 +231,14 @@ export function maneuvers(
     out.push(m);
   }
   const end = coords[coords.length - 1];
+  // 経由地（経由地の近くの節点）。同じ所で曲がるときは経由地を先に置く（「まもなく経由地、○○です。その先、右です」）
+  for (const via of plan.vias ?? []) {
+    const i = nodeAt[via.k];
+    if (i === undefined) continue;
+    const m: Maneuver = { at: cum[i], lon: coords[i][0], lat: coords[i][1], kind: 'via', name: via.label };
+    const j = out.findIndex((x) => x.at >= m.at);
+    out.splice(j < 0 ? out.length : j, 0, m);
+  }
   out.push({ at: cum[cum.length - 1], lon: end[0], lat: end[1], kind: 'arrive' });
   return out;
 }
@@ -243,6 +252,7 @@ export interface GuideState {
   toNext: number; // 次の地点まで（m）
   remaining: number; // 目的地まで（m）
   remainingSec: number;
+  viasPassed: number; // この経路の経由地のうち通り過ぎた数
   signalNo: number | null; // 次の曲がる交差点が何個目の信号か（1〜3。言えないときは null）
 }
 
@@ -261,11 +271,12 @@ export function distancePhrase(m: number): string {
 }
 
 /** 左・右（斜めも左・右と言う。高速の出口の側など） */
-const SIDE: Record<TurnKind, string> = { right: '右', left: '左', slightRight: '右', slightLeft: '左', uturn: '', arrive: '' };
+const SIDE: Record<TurnKind, string> = { right: '右', left: '左', slightRight: '右', slightLeft: '左', uturn: '', arrive: '', via: '' };
 
 /** 曲がり方の言い方。signal を渡すと「2つ目の信号を右です」（高速の案内・Uターン・目的地には付けない）。 */
 export function turnPhrase(m: Maneuver, signal: number | null = null): string {
   if (m.kind === 'arrive') return '目的地です';
+  if (m.kind === 'via') return m.name ? `経由地、${m.name}です` : '経由地です';
   if (m.hw === 'enter') {
     const from = m.name ? `${m.name}から` : '';
     const road = m.road ?? '高速道路';
@@ -316,6 +327,7 @@ export class Guide {
   private arrivedSaid = false;
   private readonly profile: MotorwayProfile | null;
   private tollSaid = new Set<number>();
+  private viasPassed = 0;
   private readonly signals: number[]; // 道順に沿った信号の交差点の位置（m。signals.ts の signalsAlong）
   /** 最後に経路の上にいたとき、高速（自動車専用道路）の範囲だったか（探し直しで高速の上から出るため） */
   onMotorway = false;
@@ -343,6 +355,12 @@ export class Guide {
     }
     this.arrivedSaid ||= old.arrivedSaid;
     this.onMotorway = old.onMotorway; // 探し直した直後も、高速の上なら高速の決まりで見る
+    // 通り過ぎた経由地: 同じ経路を描き直したときは引き継ぐ。探し直した経路は残りの経由地だけを通るので、先頭が合わず 0 から
+    const was = old.items.filter((m) => m.kind === 'via').slice(0, old.viasPassed);
+    const now = this.items.filter((m) => m.kind === 'via');
+    let k = 0;
+    while (k < was.length && k < now.length && now[k].name === was[k].name && dist([now[k].lon, now[k].lat], [was[k].lon, was[k].lat]) < 30) k++;
+    this.viasPassed = k;
     if (this.profile && old.profile) {
       // 同じ料金所（50 m 以内）はくり返さない
       for (const i of old.tollSaid) {
@@ -408,7 +426,7 @@ export class Guide {
     const next = this.items.find((m) => m.at > s.along + 5) ?? null;
     const toNext = next ? next.at - s.along : 0;
     const arrived = remaining < 20 || (next?.kind === 'arrive' && toNext < 20);
-    const sigNo = next && !next.hw && next.kind !== 'arrive' && next.kind !== 'uturn' ? signalNo(this.signals, s.along, next.at) : null;
+    const sigNo = next && !next.hw && next.kind !== 'arrive' && next.kind !== 'uturn' && next.kind !== 'via' ? signalNo(this.signals, s.along, next.at) : null;
     const speeches: Speech[] = [];
     if (!offRoute && next) {
       const i = this.items.indexOf(next);
@@ -464,9 +482,18 @@ export class Guide {
       this.arrivedSaid = true;
       speeches.push({ text: '目的地に着きました。案内を終わります', urgent: true });
     }
+    // 経由地を通り過ぎた（経路の上にいて、その地点の 5 m 手前を越えた）。数は減らさない
+    if (!offRoute) {
+      const vias = this.items.filter((m) => m.kind === 'via');
+      const n = vias.filter((m) => m.at <= s.along + 5).length;
+      for (let k = this.viasPassed; k < n; k++) {
+        speeches.push({ text: vias[k].name ? `経由地、${vias[k].name}を通過しました` : '経由地を通過しました', urgent: false });
+      }
+      this.viasPassed = Math.max(this.viasPassed, n);
+    }
     const remainingSec = this.total > 0 ? (this.plan.seconds * remaining) / this.total : 0;
     return {
-      state: { along: s.along, lateral: s.lateral, offRoute, arrived, next, toNext, remaining, remainingSec, signalNo: sigNo },
+      state: { along: s.along, lateral: s.lateral, offRoute, arrived, next, toNext, remaining, remainingSec, signalNo: sigNo, viasPassed: this.viasPassed },
       speeches,
     };
   }

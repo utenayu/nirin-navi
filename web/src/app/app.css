@@ -912,3 +912,168 @@ body,
     font-size: 22px;
   }
 }
+
+/* 経由地（2026-12-11）: 地図の番号つきの印・今のルートの並び・保存の一覧・選んだ地点の札 */
+.via-pin {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #1565c0;
+  border: 3px solid #fff;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 22px;
+  text-align: center;
+  box-sizing: border-box;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+}
+.route-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 2px solid #000;
+  border-radius: 12px;
+  padding: 8px;
+}
+.stops {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+}
+.stop-mark {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 30px;
+  text-align: center;
+}
+.stop-mark.via {
+  background: #1565c0;
+}
+.stop-mark.goal {
+  background: #d0021b;
+}
+.stop-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 17px;
+  font-weight: 800;
+  overflow-wrap: anywhere;
+}
+.mini {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  border: 2px solid #000;
+  border-radius: 10px;
+  background: #fff;
+  color: #000;
+  font-size: 20px;
+  font-weight: 800;
+}
+.mini:disabled {
+  opacity: 0.3;
+}
+.name-row {
+  display: flex;
+  gap: 6px;
+}
+.name-row .search-input {
+  flex: 1;
+  min-width: 0;
+}
+.name-row .btn {
+  flex: none;
+}
+.list-title {
+  margin: 4px 0 0;
+  font-size: 17px;
+  font-weight: 800;
+}
+.saved-item {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+.saved-item .result {
+  flex: 1;
+  min-width: 0;
+}
+.place-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.place-actions .btn {
+  min-height: 56px;
+  font-size: 20px;
+}
+/* 印の札のボタン（ここへ行く・経由地に追加・保存など・閉じる）は 2 列に折り返す */
+.poi-sheet .row {
+  flex-wrap: wrap;
+}
+.poi-sheet .row .btn {
+  flex: 1 1 45%;
+}
+
+/* QR でアプリを教える板 */
+.qr-box {
+  flex: none; /* 板の高さに押しつぶされない（押しつぶされて QR が見えなかった） */
+  align-self: center;
+  width: min(72vw, 300px);
+  aspect-ratio: 1;
+  border: 2px solid #000;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.qr-box svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.share-url {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  text-align: center;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.share-sheet .row {
+  display: flex;
+  gap: 8px;
+}
+.share-sheet {
+  top: 0;
+  max-height: none;
+}
+.share-sheet .row .btn {
+  flex: 1;
+  min-height: 56px;
+  font-size: 20px;
+}
+.share-steps p {
+  margin: 4px 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+/* 今のルートの中のボタン（ルートの保存・取り消し）は小さめ */
+.route-edit .btn {
+  min-height: 48px;
+  font-size: 18px;
+}

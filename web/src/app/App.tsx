@@ -23,6 +23,11 @@ import {
   formatDistance, formatDuration, loadPrefs, PrefsPicker, savePrefs, SearchSheet,
   type Dest, type RoutePrefs,
 } from './Destination.tsx';
+import {
+  addPlace, addRoute, loadPlaces, loadRoutes, MAX_VIAS, moveVia, PLACES_KEY, removePlace, removeRoute, ROUTES_KEY, samePlace, store,
+  type SavedRoute,
+} from './saved.ts';
+import { ShareSheet } from './ShareApp.tsx';
 import { AlertSign, ALERT_TEXT, LimitSign } from './Signs.tsx';
 import { useGps, type Fix, type GpsState } from './useGps.ts';
 import { useWakeLock, type WakeState } from './useWakeLock.ts';
@@ -81,6 +86,7 @@ declare global {
       matcherBlockMs?: number;
       reroutes?: number;
       alts?: Plan[];
+      vias?: number; // 今の経路が通る経由地の数（通り過ぎたものを除く）
       turns?: { rules: number; mismatched: boolean } | null;
       motorway?: { junctions: number; tolls: number; mismatched: boolean };
       pois?: number;
@@ -222,8 +228,17 @@ export function App({ data }: { data: DataChoice }) {
   const [cls, setCls] = useState<VehicleClass>(loadClass);
   const [picking, setPicking] = useState(false);
   const [showCredit, setShowCredit] = useState(false);
+  const [sharing, setSharing] = useState(false); // QR でアプリを教える板
   const [searching, setSearching] = useState(false);
   const [dest, setDest] = useState<Dest | null>(null);
+  const [vias, setVias] = useState<Dest[]>([]); // 経由地（この順に通る）
+  const [place, setPlace] = useState<Dest | null>(null); // 選んだ地点の札（目的地にする・経由地に足す・保存する）
+  const [naming, setNaming] = useState<string | null>(null); // 場所を保存するときの名前（入れている間）
+  const [places, setPlaces] = useState<Dest[]>(() => loadPlaces());
+  const [routes, setRoutes] = useState<SavedRoute[]>(() => loadRoutes());
+  const [listMsg, setListMsg] = useState<string | null>(null); // 保存できなかったときの知らせ
+  const viaDone = useRef(0); // 走行中に通り過ぎた経由地の数（探し直しでは残りの経由地だけを通る）
+  const viaMarkers = useRef<Marker[]>([]);
   const [prefs, setPrefs] = useState<RoutePrefs>(loadPrefs);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [alts, setAlts] = useState<Plan[]>([]); // 出発前に選べる経路（先頭がいちばん速い）
@@ -774,6 +789,7 @@ export function App({ data }: { data: DataChoice }) {
     }
     setCancelArm(false);
     setDest(null);
+    setVias([]);
     setRerouting(false);
     onRerouted.current = null;
     say('案内を終了しました', true);
@@ -802,7 +818,67 @@ export function App({ data }: { data: DataChoice }) {
     originFixed.current = true;
     setOriginTick((t) => t + 1);
   }, [fix, dest, started]);
-  longPress.current = (ll) => chooseDest({ ...ll, label: '地図で選んだ場所' });
+  longPress.current = (ll) => openPlace({ ...ll, label: '地図で選んだ場所' });
+
+  // 選んだ地点の札を開く（目的地にする・経由地に足す・保存するを選ぶ）
+  function openPlace(d: Dest) {
+    getRouter().catch(() => {});
+    setPlace(d);
+    setNaming(null);
+    setListMsg(null);
+    setSearching(false);
+    setPoiPick(null);
+  }
+  const addVia = (d: Dest) => {
+    if (vias.length >= MAX_VIAS) return;
+    if (!dest) {
+      // 目的地より先に経由地を選んだ: 出発地はここで決める（目的地を選んだときに決め直す）
+      const map = mapRef.current;
+      origin.current = fix ? { lon: fix.lon, lat: fix.lat } : map ? { lon: map.getCenter().lng, lat: map.getCenter().lat } : null;
+    }
+    setVias((v) => [...v, { lon: d.lon, lat: d.lat, label: d.label }]);
+    setPlace(null);
+    setPoiPick(null);
+  };
+  const clearRoute = () => {
+    setDest(null);
+    setVias([]);
+  };
+  // 保存（端末の中だけ）。書けなければ知らせる
+  const keep = <T,>(key: string, list: T[], set: (v: T[]) => void) => {
+    set(list);
+    setListMsg(store(key, list) ? null : '端末に保存できませんでした（保存できる量が足りない可能性があります）');
+  };
+  const savePlace = (d: Dest) => keep(PLACES_KEY, addPlace(places, d), setPlaces);
+  const unsavePlace = (d: Dest) => keep(PLACES_KEY, removePlace(places, d), setPlaces);
+  const saveRoute = (name: string) => {
+    if (dest) keep(ROUTES_KEY, addRoute(routes, { name, vias, dest, at: Date.now() }), setRoutes);
+  };
+  const deleteRoute = (name: string) => keep(ROUTES_KEY, removeRoute(routes, name), setRoutes);
+  const loadRoute = (r: SavedRoute) => {
+    setVias(r.vias.slice(0, MAX_VIAS));
+    chooseDest(r.dest);
+  };
+
+  // 経由地の印（番号つき）
+  useEffect(() => {
+    const map = mapRef.current;
+    for (const m of viaMarkers.current) m.remove();
+    viaMarkers.current = [];
+    if (!map || !ready) return;
+    vias.forEach((v, i) => {
+      const el = document.createElement('div');
+      el.className = 'via-pin';
+      el.textContent = String(i + 1);
+      el.setAttribute('aria-label', `経由地 ${i + 1}`);
+      viaMarkers.current.push(new Marker({ element: el }).setLngLat([v.lon, v.lat]).addTo(map));
+    });
+  }, [vias, ready]);
+
+  // 経由地・目的地を変えたら、通り過ぎた経由地の数を数え直す（経路を探すより先に動く）
+  useEffect(() => {
+    viaDone.current = 0;
+  }, [vias, dest]);
 
   // 目的地の印
   useEffect(() => {
@@ -853,17 +929,31 @@ export function App({ data }: { data: DataChoice }) {
         const fullOpt = { ...opt, twostep: ts?.sure, blocked: blocked?.blocked, turns: turns ?? undefined };
         // 高速の上で外れたときは、高速の節点から探し直す（高架の下の一般道から出ない）
         const onMw = started && !!now && !!guideRef.current?.onMotorway;
-        const p = svc.plan(from, dest, fullOpt, started && now ? now.heading : null, onMw);
+        // 経由地は、走行中に通り過ぎたものを除いた残りを順に通る
+        const base = Math.min(viaDone.current, vias.length);
+        const rest = vias.slice(base);
+        const found = svc.planVia(from, rest, dest, fullOpt, started && now ? now.heading : null, onMw);
+        const p = found.plan ? { ...found.plan, viaBase: base } : null;
+        if (window.__nv) window.__nv.vias = rest.length;
         if (cancelled) return;
         planRestricted.current = !!blocked;
         setPlan(p);
         setAlts(p ? [p] : []);
-        setRouteMsg(p ? null : 'この区分で通れる経路が見つかりません');
+        setRouteMsg(
+          p
+            ? null
+            : rest.length && found.failed >= 0
+              ? found.failed < rest.length
+                ? `経由地「${rest[found.failed].label}」へ行ける経路が見つかりません`
+                : '最後の経由地から目的地へ行ける経路が見つかりません'
+              : 'この区分で通れる経路が見つかりません',
+        );
         setRerouting(false);
         const after = onRerouted.current;
         onRerouted.current = null;
         if (p && after) after(p);
-        if (p && !started) {
+        // 別の経路は経由地が無いときだけ（別の経路の探し方は出発と到着の節点だけを見るので、経由地を通らない）
+        if (p && !started && !rest.length) {
           // 別の経路は、最初の経路を画面に出してから探す
           await new Promise((r) => window.setTimeout(r, 30));
           if (cancelled) return;
@@ -892,7 +982,7 @@ export function App({ data }: { data: DataChoice }) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- started は探し直しのきっかけにしない
-  }, [dest, cls, prefs, ready, originTick, rerouteTick]);
+  }, [dest, vias, cls, prefs, ready, originTick, rerouteTick]);
 
   // 走行中の案内を作る（経路・区分が変わったとき）。前の案内で話した段は引き継ぐ
   useEffect(() => {
@@ -908,7 +998,8 @@ export function App({ data }: { data: DataChoice }) {
     const g = new Guide(plan, items, motorwayProfile(svc.graph, plan, CLASS_RULES[cls].mask, mwIndex.current), sig);
     if (!guideRef.current && announceGuide.current && dest) {
       announceGuide.current = false;
-      say(`${dest.label}まで案内します。およそ${formatDuration(plan.seconds)}です`, true);
+      const through = plan.vias?.length ? `経由地${plan.vias.length}か所を通って、` : '';
+      say(`${through}${dest.label}まで案内します。およそ${formatDuration(plan.seconds)}です`, true);
     }
     if (guideRef.current) g.inherit(guideRef.current);
     guideRef.current = g;
@@ -921,6 +1012,7 @@ export function App({ data }: { data: DataChoice }) {
     if (!g || !fix || !started) return;
     const { state, speeches } = g.update(fix.lon, fix.lat, fix.accuracy, fix.speedKmh);
     setGuideState(state);
+    viaDone.current = (g.plan.viaBase ?? 0) + state.viasPassed;
     onRoute.current = !state.offRoute && state.lateral <= Math.max(20, fix.accuracy);
     if (window.__nv) window.__nv.guide = state;
     if (state.offRoute) {
@@ -940,6 +1032,7 @@ export function App({ data }: { data: DataChoice }) {
       window.setTimeout(() => {
         arriving.current = false;
         setDest(null);
+        setVias([]);
       }, 4000);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 位置と経路が変わったときだけ進める
@@ -1312,11 +1405,12 @@ export function App({ data }: { data: DataChoice }) {
                 <>
                   <span className="dest-label">{dest.label}</span>
                   <span className="dest-sub">
-                    {plan
-                      ? `${formatDistance(plan.meters)}・約 ${formatDuration(plan.seconds)}`
-                      : (routeMsg ?? '')}
+                    {(vias.length ? `経由地 ${vias.length}・` : '') +
+                      (plan ? `${formatDistance(plan.meters)}・約 ${formatDuration(plan.seconds)}` : (routeMsg ?? ''))}
                   </span>
                 </>
+              ) : vias.length ? (
+                `目的地を探す（経由地 ${vias.length}）`
               ) : (
                 '目的地を探す'
               )}
@@ -1354,16 +1448,27 @@ export function App({ data }: { data: DataChoice }) {
         <SearchSheet
           base={data.root}
           near={fix ? { lon: fix.lon, lat: fix.lat } : mapRef.current ? { lon: mapRef.current.getCenter().lng, lat: mapRef.current.getCenter().lat } : null}
-          onPick={chooseDest}
+          onPick={openPlace}
           onClear={
-            dest
+            dest || vias.length
               ? () => {
-                  setDest(null);
+                  clearRoute();
                   setSearching(false);
                 }
               : undefined
           }
           onClose={() => setSearching(false)}
+          dest={dest}
+          vias={vias}
+          places={places}
+          routes={routes}
+          msg={listMsg}
+          onRemoveVia={(i) => setVias((v) => v.filter((_, j) => j !== i))}
+          onMoveVia={(i, d) => setVias((v) => moveVia(v, i, d))}
+          onSaveRoute={saveRoute}
+          onLoadRoute={loadRoute}
+          onDeleteRoute={deleteRoute}
+          onDeletePlace={unsavePlace}
         />
       )}
 
@@ -1446,6 +1551,16 @@ export function App({ data }: { data: DataChoice }) {
             </button>
           )}
           {(updater?.error || checkMsg) && <p className="about">{updater?.error || checkMsg}</p>}
+          <button
+            type="button"
+            className="btn toggle"
+            onClick={() => {
+              setPicking(false);
+              setSharing(true);
+            }}
+          >
+            QRでアプリを教える
+          </button>
           <button type="button" className="btn big" onClick={() => setPicking(false)}>
             閉じる
           </button>
@@ -1476,12 +1591,88 @@ export function App({ data }: { data: DataChoice }) {
                 ここへ行く
               </button>
             )}
+            {poiPick.k !== CAMERA_KIND && (dest || vias.length > 0) && (
+              <button
+                type="button"
+                className="btn"
+                disabled={vias.length >= MAX_VIAS}
+                onClick={() => addVia({ lon: poiPick.lon, lat: poiPick.lat, label: poiPick.name || POI_KIND_NAME[poiPick.k] })}
+              >
+                経由地に追加
+              </button>
+            )}
+            {poiPick.k !== CAMERA_KIND && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const d = { lon: poiPick.lon, lat: poiPick.lat, label: poiPick.name || POI_KIND_NAME[poiPick.k] };
+                  openPlace(d);
+                  // 保存済みでなければ、名前の入力まで開く
+                  if (!places.some((p) => samePlace(p, d))) setNaming(d.label);
+                }}
+              >
+                場所を保存
+              </button>
+            )}
             <button type="button" className="btn" onClick={() => setPoiPick(null)}>
               閉じる
             </button>
           </div>
         </div>
       )}
+
+      {place && (
+        <div className="sheet place-sheet" role="dialog" aria-label="選んだ場所">
+          <p className="sheet-title">{place.label}</p>
+          <div className="place-actions">
+            <button
+              type="button"
+              className="btn big accent"
+              onClick={() => {
+                chooseDest(place);
+                setPlace(null);
+              }}
+            >
+              {dest ? '目的地をここにする' : 'ここへ行く'}
+            </button>
+            <button type="button" className="btn" disabled={vias.length >= MAX_VIAS} onClick={() => addVia(place)}>
+              {vias.length >= MAX_VIAS ? `経由地は ${MAX_VIAS} か所まで` : `経由地に追加${vias.length ? `（${vias.length + 1} か所目）` : ''}`}
+            </button>
+            {places.some((p) => samePlace(p, place)) ? (
+              <button type="button" className="btn" onClick={() => unsavePlace(place)}>
+                保存した場所から消す
+              </button>
+            ) : naming === null ? (
+              <button type="button" className="btn" onClick={() => setNaming(place.label)}>
+                場所を保存
+              </button>
+            ) : (
+              <div className="name-row">
+                <input className="search-input" value={naming} onChange={(e) => setNaming(e.target.value)} aria-label="場所の名前" />
+                <button
+                  type="button"
+                  className="btn accent"
+                  onClick={() => {
+                    const d = { ...place, label: naming.trim() || place.label };
+                    savePlace(d);
+                    setPlace(d);
+                    setNaming(null);
+                  }}
+                >
+                  保存する
+                </button>
+              </div>
+            )}
+            {listMsg && <p className="note bad-text">{listMsg}</p>}
+            <button type="button" className="btn" onClick={() => setPlace(null)}>
+              閉じる
+            </button>
+          </div>
+        </div>
+      )}
+
+      {sharing && <ShareSheet url={APP_BASE} onClose={() => setSharing(false)} />}
 
       {showCredit && (
         <div className="sheet credit-sheet" role="dialog" aria-label="出典">
@@ -1507,6 +1698,9 @@ export function App({ data }: { data: DataChoice }) {
             </li>
             <li>
               地図の作成: <a href="https://protomaps.com">Protomaps</a>・Planetiler。字体 Noto Sans（SIL OFL）
+            </li>
+            <li>
+              QR コード: qrcode-generator（Copyright (c) 2009 Kazuhiko Arase、MIT ライセンス）。QR コードは株式会社デンソーウェーブの登録商標
             </li>
           </ul>
           <p className="note">交通規制は実際と違うことがあります。必ず実際の標識・標示に従ってください。</p>

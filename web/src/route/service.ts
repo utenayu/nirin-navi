@@ -20,6 +20,15 @@ export interface Plan {
   heading?: number | null; // 走行中に探し直したときの進む向き（最初の交差点の案内に使う）
   meters: number; // 出発地・目的地から道までの直線を足した距離
   seconds: number;
+  // 経由地（2026-12-11）: 経路の節点の並び（result.nodes）の何番目で経由地を通るか。経由地の近くの節点で区間をつなぐので、
+  // 経由地そのもの（道から離れた点）までは行かない
+  vias?: { k: number; label: string }[];
+  viaBase?: number; // この経路を探したとき、利用者の経由地のうち先頭からいくつを通り過ぎていたか（探し直しで残りだけを通る）
+}
+
+/** 経由地・目的地の点（名前つき） */
+export interface NamedPoint extends LonLat {
+  label: string;
 }
 
 /** 道までの距離がこれより遠い節点は使わない（m）。 */
@@ -169,6 +178,82 @@ export class RouteService {
       }
     }
     return null;
+  }
+
+  /**
+   * 経由地を順に通る経路。区間ごとに探し、前の区間の終わりの節点から次の区間を探して、節点の並びを 1 本につなぐ
+   * （曲がる地点・高速の範囲・線の形は 1 本の経路として作れる）。経由地が無ければ plan と同じ。
+   * 見つからなければ plan は null、failed はつなげなかった区間の番号（0 なら出発地から最初の経由地）。
+   */
+  planVia(
+    from: LonLat,
+    stops: NamedPoint[],
+    to: LonLat,
+    opt: RouteOptions,
+    heading?: number | null,
+    onMotorway = false,
+  ): { plan: Plan | null; failed: number } {
+    if (!stops.length) {
+      const p = this.plan(from, to, opt, heading, onMotorway);
+      return { plan: p, failed: p ? -1 : 0 };
+    }
+    const g = this.graph;
+    const at = (v: number): LonLat => ({ lon: g.nodeLon[v] / 1e7, lat: g.nodeLat[v] / 1e7 });
+    const parts: Plan[] = [];
+    let start: LonLat = from;
+    for (let i = 0; i <= stops.length; i++) {
+      const target = i < stops.length ? stops[i] : to;
+      const p = this.plan(start, target, opt, i === 0 ? heading : null, i === 0 ? onMotorway : false);
+      if (!p) return { plan: null, failed: i };
+      if (parts.length) {
+        const prev = parts[parts.length - 1].result.nodes;
+        // 前の区間の終わりの節点から出られなかった（一方通行の行き止まりなど）
+        if (p.result.nodes[0] !== prev[prev.length - 1]) return { plan: null, failed: i };
+      }
+      parts.push(p);
+      const ns = p.result.nodes;
+      start = at(ns[ns.length - 1]);
+    }
+    const nodes: number[] = [];
+    const edges: number[] = [];
+    const vias: { k: number; label: string }[] = [];
+    let rs = 0;
+    let rm = 0;
+    let settled = 0;
+    let ms = 0;
+    parts.forEach((p, i) => {
+      const r = p.result;
+      nodes.push(...(i === 0 ? r.nodes : r.nodes.slice(1)));
+      edges.push(...r.edges);
+      if (i < stops.length) vias.push({ k: nodes.length - 1, label: stops[i].label });
+      rs += r.seconds;
+      rm += r.meters;
+      settled += r.settled;
+      ms += r.ms;
+    });
+    const result: RouteResult = { found: true, nodes, edges, seconds: rs, meters: rm, settled, ms };
+    const first = parts[0];
+    const last = parts[parts.length - 1];
+    // 道までの直線は出発地と目的地だけ（経由地は近くの節点を通るだけ）
+    const d = (a: LonLat, b: LonLat) => Math.hypot((a.lon - b.lon) * Math.cos((a.lat * Math.PI) / 180), a.lat - b.lat) * 111195;
+    const n0 = at(nodes[0]);
+    const nEnd = at(nodes[nodes.length - 1]);
+    const firstEnd = at(first.result.nodes[first.result.nodes.length - 1]);
+    // 最初の区間の見積もりから、経由地までの直線の分を引く（高速の上の前方の節点から出たときの速さを生かす）
+    const startSec = Math.max(0, first.seconds - first.result.seconds - d(firstEnd, stops[0]) / (20 / 3.6));
+    return {
+      plan: {
+        result, from, to,
+        ...this.geometry(result, from, to),
+        detailed: this.hasShape,
+        heading: heading ?? null,
+        meters: rm + d(from, n0) + d(nEnd, to),
+        // 最後の区間は前の節点から出るので、見積もりの残りは目的地までの直線の分だけ
+        seconds: rs + startSec + Math.max(0, last.seconds - last.result.seconds),
+        vias,
+      },
+      failed: -1,
+    };
   }
 
   /**

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AddressIndex, type AddressHit } from '../search/address.ts';
 import { NameIndex, type NameHit } from '../search/names.ts';
 import type { VehicleClass } from '../route/astar.ts';
+import { routeName, type SavedRoute } from './saved.ts';
 
 export interface Dest {
   lon: number;
@@ -55,13 +56,36 @@ export function SearchSheet({
   onPick,
   onClear,
   onClose,
+  dest = null,
+  vias = [],
+  places = [],
+  routes = [],
+  msg = null,
+  onRemoveVia,
+  onMoveVia,
+  onSaveRoute,
+  onLoadRoute,
+  onDeleteRoute,
+  onDeletePlace,
 }: {
   base: string;
   near: { lon: number; lat: number } | null;
-  onPick: (d: Dest) => void;
-  onClear?: () => void; // 目的地を決めてあるときだけ
+  onPick: (d: Dest) => void; // 候補・保存した場所を選んだ（目的地にする・経由地に足すかは次の札で選ぶ）
+  onClear?: () => void; // 目的地か経由地を決めてあるときだけ
   onClose: () => void;
+  dest?: Dest | null;
+  vias?: Dest[];
+  places?: Dest[];
+  routes?: SavedRoute[];
+  msg?: string | null; // 保存できなかったときの知らせ
+  onRemoveVia?: (i: number) => void;
+  onMoveVia?: (i: number, d: number) => void;
+  onSaveRoute?: (name: string) => void;
+  onLoadRoute?: (r: SavedRoute) => void;
+  onDeleteRoute?: (name: string) => void;
+  onDeletePlace?: (d: Dest) => void;
 }) {
+  const [naming, setNaming] = useState<string | null>(null); // ルートの名前を入れている間
   const [q, setQ] = useState('');
   const [addr, setAddr] = useState<AddressIndex | null>(null);
   const [names, setNames] = useState<NameIndex | null>(null);
@@ -102,11 +126,57 @@ export function SearchSheet({
   return (
     <div className="sheet search-sheet" role="dialog" aria-label="目的地を探す">
       <p className="sheet-title">目的地を探す</p>
-      {onClear && (
-        <button type="button" className="btn clear-btn" onClick={onClear}>
-          目的地を取り消す
-        </button>
+      {(dest || vias.length > 0) && (
+        <div className="route-edit" aria-label="今のルート">
+          <ol className="stops">
+            {vias.map((v, i) => (
+              <li key={`v:${i}:${v.lon}:${v.lat}`} className="stop">
+                <span className="stop-mark via">{i + 1}</span>
+                <span className="stop-label">{v.label}</span>
+                <button type="button" className="mini" aria-label={`経由地 ${i + 1} を前へ`} disabled={i === 0} onClick={() => onMoveVia?.(i, -1)}>
+                  ↑
+                </button>
+                <button type="button" className="mini" aria-label={`経由地 ${i + 1} を後ろへ`} disabled={i === vias.length - 1} onClick={() => onMoveVia?.(i, 1)}>
+                  ↓
+                </button>
+                <button type="button" className="mini" aria-label={`経由地 ${i + 1} を外す`} onClick={() => onRemoveVia?.(i)}>
+                  ×
+                </button>
+              </li>
+            ))}
+            <li className="stop">
+              <span className="stop-mark goal">着</span>
+              <span className="stop-label">{dest ? dest.label : '目的地を選んでください'}</span>
+            </li>
+          </ol>
+          {dest && onSaveRoute && naming === null && (
+            <button type="button" className="btn" onClick={() => setNaming(routeName(vias, dest))}>
+              このルートを保存
+            </button>
+          )}
+          {dest && onSaveRoute && naming !== null && (
+            <div className="name-row">
+              <input className="search-input" value={naming} onChange={(e) => setNaming(e.target.value)} aria-label="ルートの名前" />
+              <button
+                type="button"
+                className="btn accent"
+                onClick={() => {
+                  onSaveRoute(naming);
+                  setNaming(null);
+                }}
+              >
+                保存する
+              </button>
+            </div>
+          )}
+          {onClear && (
+            <button type="button" className="btn clear-btn" onClick={onClear}>
+              目的地と経由地を取り消す
+            </button>
+          )}
+        </div>
       )}
+      {msg && <p className="note bad-text">{msg}</p>}
       <input
         ref={input}
         className="search-input"
@@ -141,6 +211,45 @@ export function SearchSheet({
           </li>
         ))}
       </ul>
+      {!q.trim() && routes.length > 0 && (
+        <>
+          <p className="list-title">保存したルート</p>
+          <ul className="results saved-list" aria-label="保存したルート">
+            {routes.map((r) => (
+              <li key={`r:${r.name}`} className="saved-item">
+                <button type="button" className="result" onClick={() => onLoadRoute?.(r)}>
+                  <span className="r-main">{r.name}</span>
+                  <span className="r-sub">{r.vias.length ? `経由地 ${r.vias.length} か所・` : ''}{r.dest.label}</span>
+                </button>
+                <button type="button" className="mini" aria-label={`ルート「${r.name}」を消す`} onClick={() => onDeleteRoute?.(r.name)}>
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {!q.trim() && places.length > 0 && (
+        <>
+          <p className="list-title">保存した場所</p>
+          <ul className="results saved-list" aria-label="保存した場所">
+            {places.map((d) => (
+              <li key={`p:${d.label}:${d.lon}:${d.lat}`} className="saved-item">
+                <button type="button" className="result" onClick={() => onPick(d)}>
+                  <span className="r-main">{d.label}</span>
+                  <span className="r-sub">
+                    保存した場所
+                    {near ? `・${km(Math.hypot((d.lon - near.lon) * Math.cos((near.lat * Math.PI) / 180), d.lat - near.lat) * 111195)}` : ''}
+                  </span>
+                </button>
+                <button type="button" className="mini" aria-label={`場所「${d.label}」を消す`} onClick={() => onDeletePlace?.(d)}>
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       <p className="note">地図を長押しして目的地を選ぶこともできます。</p>
       <button type="button" className="btn big" onClick={onClose}>
         閉じる
