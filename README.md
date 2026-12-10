@@ -2,17 +2,19 @@
 
 バイク・原付向けの Web ナビ（PWA）です。サーバーを持たず、静的ファイルの配信とスマホの中の処理だけで動かします（費用ゼロ）。
 
-- 地図: OpenStreetMap から Planetiler（Protomaps basemaps）で作った PMTiles を、20 MiB 以下の区画ファイルに分けて配る
-- 経路探索: スマホの中（Web Worker）で行う。道路網は OSM から作ったバイナリ（`pipeline/build_graph.py`）
-- 規制: JARTIC「交通規制情報」オープンデータを OSM の道路に照合して使う
-- 配信: Cloudflare Pages（無料プラン）。データは GitHub Actions で作る
+- 地図: OpenStreetMap から Planetiler（Protomaps basemaps）で作った PMTiles（z14 まで）を、8 MiB 以下の区画ファイルに分けて配る
+- 経路探索: スマホの中で行う。道路網は OSM から作ったバイナリ（`pipeline/build_graph.py`）。高速道路・その他の有料道路は使う・使わないを選べる
+- 規制: JARTIC「交通規制情報」オープンデータを OSM の道路に照合して使う（一時停止・制限速度・一方通行・通行止め・二段階右折の警告と音声）
+- 目的地: 地図の長押し、施設の名前（OSM から作った索引）、住所（国土交通省「位置参照情報」から作った索引）で探す。どれも端末の中で探し、外部の検索サービスは使わない
+- 配信: Cloudflare Workers の静的配信（無料プラン）。データは GitHub Actions で作る
 
-いまは**段階 0（実測）**です。対象は愛知県で、のちに東海 3 県（愛知・岐阜・三重）へ広げます。設計と決めたことは [docs/設計.md](docs/設計.md) にまとめています。
+いまは**段階 3（経路探索と案内）**を作っています。対象は愛知県で、のちに東海 3 県（愛知・岐阜・三重）へ広げます。設計と決めたことは [docs/設計.md](docs/設計.md) にまとめています。
 
 ## 出典・ライセンス
 
 - 地図データ: © OpenStreetMap contributors（[ODbL](https://opendatacommons.org/licenses/odbl/)）。このリポジトリが作る地図と道路網は OSM の派生データベースで、ODbL に従います
 - 交通規制: 出典：「交通規制情報」（公益財団法人日本道路交通情報センター）（https://www.jartic.or.jp/service/opendata/）を加工して作成
+- 住所: 出典：位置参照情報ダウンロードサービス（国土交通省）（https://nlftp.mlit.go.jp/isj/）。「位置参照情報ダウンロードサービス」（国土交通省）をもとに加工して作成（[公共データ利用規約 第1.0版](https://www.digital.go.jp/resources/open_data/public_data_license_v1.0)）
 - 地図の作成: [Protomaps basemaps](https://github.com/protomaps/basemaps)（コード BSD-3-Clause、地図のデザイン CC0）、[Planetiler](https://github.com/onthegomap/planetiler)
 - 地図の字体と記号画像: [protomaps/basemaps-assets](https://github.com/protomaps/basemaps-assets)（commit 028c18f）を `web/public/basemaps-assets` に同梱。字体 Noto Sans は [SIL Open Font License](web/public/basemaps-assets/fonts/OFL.txt)、記号画像は MIT ライセンスの [tangrams/icons](https://github.com/tangrams/icons/blob/master/LICENSE.md) に由来（許諾文: [web/public/basemaps-assets/sprites/LICENSE-tangrams-icons.md](web/public/basemaps-assets/sprites/LICENSE-tangrams-icons.md)）
 - 画面: [MapLibre GL JS](https://github.com/maplibre/maplibre-gl-js)（BSD-3-Clause）、[PMTiles](https://github.com/protomaps/PMTiles)（BSD-3-Clause）、React（MIT）

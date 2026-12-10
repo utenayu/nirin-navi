@@ -72,9 +72,10 @@ export function parseGraph(buf: ArrayBuffer): Graph {
     edgeFlags: out.edge_flags as Uint16Array,
     edgeSpeed: out.edge_speed as Uint8Array,
     edgeSeg: out.edge_seg as Uint32Array,
-    segFirst: out.seg_first as Uint32Array,
-    segLast: out.seg_last as Uint32Array,
-    shapeLon: out.shape_lon as Int32Array,
-    shapeLat: out.shape_lat as Int32Array,
+    // 線の形は別のファイル（shape）。核だけ読んだときは空にする
+    segFirst: (out.seg_first as Uint32Array) ?? new Uint32Array(0),
+    segLast: (out.seg_last as Uint32Array) ?? new Uint32Array(0),
+    shapeLon: (out.shape_lon as Int32Array) ?? new Int32Array(0),
+    shapeLat: (out.shape_lat as Int32Array) ?? new Int32Array(0),
   };
 }

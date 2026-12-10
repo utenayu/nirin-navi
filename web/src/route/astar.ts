@@ -1,7 +1,7 @@
 // 端末の中で動く経路探索（A*）。所要時間（秒）を最小にする。
 // 段階 0 の版: 曲がる向きの規制・二段階右折の重み・時間帯の規制はまだ入れていない。
 
-import { F_MOPED, F_MOTO, F_MOTORWAY, F_SMALL, type Graph } from './graph.ts';
+import { F_MOPED, F_MOTO, F_MOTORWAY, F_SMALL, F_TOLL, type Graph } from './graph.ts';
 
 export type VehicleClass = 'moped' | 'small' | 'moto';
 
@@ -14,7 +14,16 @@ export const CLASS_RULES: Record<VehicleClass, { mask: number; capKmh: number; l
 
 export interface RouteOptions {
   cls: VehicleClass;
+  /** 高速道路・自動車専用道路を使わない（走れるのは 126cc 以上だけ） */
   avoidMotorway?: boolean;
+  /** 高速道路でない有料道路を使わない */
+  avoidToll?: boolean;
+}
+
+/** 使わない区間か（設定の高速道路・その他の有料道路）。 */
+export function avoided(f: number, avoidMotorway: boolean, avoidToll: boolean): boolean {
+  if (avoidMotorway && f & F_MOTORWAY) return true;
+  return avoidToll && (f & (F_TOLL | F_MOTORWAY)) === F_TOLL;
 }
 
 export interface RouteResult {
@@ -55,15 +64,15 @@ export class Router {
   }
 
   /** その区分で使う区間の最高速度（m/s）。目安（heuristic）が過大にならないように実データから取る。 */
-  private vmax(mask: number, capKmh: number, avoid: boolean): number {
-    const k = `${mask}/${capKmh}/${avoid}`;
+  private vmax(mask: number, capKmh: number, avoid: boolean, avoidToll: boolean): number {
+    const k = `${mask}/${capKmh}/${avoid}/${avoidToll}`;
     const hit = this.vmaxCache.get(k);
     if (hit !== undefined) return hit;
     const { edgeFlags, edgeSpeed } = this.g;
     let best = 1;
     for (let e = 0; e < edgeFlags.length; e++) {
       const f = edgeFlags[e];
-      if (!(f & mask) || (avoid && f & F_MOTORWAY)) continue;
+      if (!(f & mask) || avoided(f, avoid, avoidToll)) continue;
       const v = Math.min(edgeSpeed[e], capKmh);
       if (v > best) best = v;
     }
@@ -142,9 +151,10 @@ export class Router {
     const t0 = performance.now();
     const rule = CLASS_RULES[opt.cls];
     const avoid = !!opt.avoidMotorway;
+    const avoidToll = !!opt.avoidToll;
     const mask = rule.mask;
     const cap = rule.capKmh;
-    const vmax = this.vmax(mask, cap, avoid);
+    const vmax = this.vmax(mask, cap, avoid, avoidToll);
     const g = this.g;
     const { nodeLon, nodeLat, csrOffset, edgeTo, edgeLenDm, edgeFlags, edgeSpeed } = g;
     const tLon = nodeLon[dst];
@@ -174,7 +184,7 @@ export class Router {
       const gu = this.gScore[u];
       for (let e = csrOffset[u], end = csrOffset[u + 1]; e < end; e++) {
         const f = edgeFlags[e];
-        if (!(f & mask) || (avoid && f & F_MOTORWAY)) continue;
+        if (!(f & mask) || avoided(f, avoid, avoidToll)) continue;
         const v = edgeTo[e];
         if (this.closed[v]) continue;
         const speed = Math.min(edgeSpeed[e], cap) / 3.6;

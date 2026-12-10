@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { CLASS_RULES, Router, type VehicleClass } from '../src/route/astar.ts';
-import { F_MOPED, F_MOTO, F_MOTORWAY, F_SMALL, type Graph } from '../src/route/graph.ts';
+import { F_MOPED, F_MOTO, F_MOTORWAY, F_SMALL, F_TOLL, type Graph } from '../src/route/graph.ts';
 
 function rng(seed: number): () => number {
   let s = seed >>> 0;
@@ -36,8 +36,10 @@ function makeGrid(w: number, h: number, seed: number): Graph {
     const len = Math.round(chord * (1 + rand() * 0.3) * 10); // 曲がりの分だけ長い
     const r = rand();
     let flags = F_MOPED | F_SMALL | F_MOTO;
-    if (r < 0.08) flags = F_MOTO | F_MOTORWAY;
+    if (r < 0.05) flags = F_MOTO | F_MOTORWAY | F_TOLL; // 有料の高速道路
+    else if (r < 0.08) flags = F_MOTO | F_MOTORWAY; // 無料の自動車専用道路
     else if (r < 0.14) flags = F_SMALL | F_MOTO;
+    else if (r < 0.2) flags = F_MOPED | F_SMALL | F_MOTO | F_TOLL; // 高速でない有料道路
     const speed = [20, 30, 40, 50, 60, 80, 100][Math.floor(rand() * 7)];
     const oneway = rand() < 0.15;
     adj[a].push({ to: b, len, flags, speed });
@@ -77,7 +79,7 @@ function makeGrid(w: number, h: number, seed: number): Graph {
 }
 
 /** 素朴な Dijkstra（比べる相手。配列を全部見て最小を選ぶ）。 */
-function dijkstra(g: Graph, src: number, dst: number, cls: VehicleClass, avoid: boolean): number {
+function dijkstra(g: Graph, src: number, dst: number, cls: VehicleClass, avoid: boolean, avoidToll = false): number {
   const { mask, capKmh } = CLASS_RULES[cls];
   const n = g.nodeLon.length;
   const dist = new Float64Array(n).fill(Infinity);
@@ -91,7 +93,10 @@ function dijkstra(g: Graph, src: number, dst: number, cls: VehicleClass, avoid: 
     done[u] = 1;
     for (let e = g.csrOffset[u]; e < g.csrOffset[u + 1]; e++) {
       const f = g.edgeFlags[e];
-      if (!(f & mask) || (avoid && f & F_MOTORWAY)) continue;
+      if (!(f & mask)) continue;
+      const motorway = (f & F_MOTORWAY) !== 0;
+      if (avoid && motorway) continue;
+      if (avoidToll && !motorway && (f & F_TOLL) !== 0) continue;
       const v = g.edgeTo[e];
       const t = dist[u] + g.edgeLenDm[e] / 10 / (Math.min(g.edgeSpeed[e], capKmh) / 3.6);
       if (t < dist[v]) dist[v] = t;
@@ -99,26 +104,33 @@ function dijkstra(g: Graph, src: number, dst: number, cls: VehicleClass, avoid: 
   }
 }
 
-test('A* の所要時間が Dijkstra と一致する（区分 3 つ・高速を避ける／避けない）', () => {
+test('A* の所要時間が Dijkstra と一致する（区分 3 つ・高速／その他の有料道路を避ける・避けない）', () => {
   const g = makeGrid(25, 25, 42);
   const router = new Router(g);
   const rand = rng(7);
   let compared = 0;
   let unreachable = 0;
+  let tollChanged = 0; // その他の有料道路を避けると所要時間が変わった組（避ける処理を本当に通ったか）
   for (let i = 0; i < 60; i++) {
     const a = Math.floor(rand() * 625);
     const b = Math.floor(rand() * 625);
     for (const cls of ['moped', 'small', 'moto'] as VehicleClass[]) {
-      for (const avoid of [false, true]) {
-        const want = dijkstra(g, a, b, cls, avoid);
-        const got = router.route(a, b, { cls, avoidMotorway: avoid });
+      for (const [avoid, avoidToll] of [[false, false], [true, false], [false, true], [true, true]]) {
+        const want = dijkstra(g, a, b, cls, avoid, avoidToll);
+        if (avoidToll && want !== dijkstra(g, a, b, cls, avoid, false)) tollChanged++;
+        const got = router.route(a, b, { cls, avoidMotorway: avoid, avoidToll });
         if (want === Infinity) {
           assert.equal(got.found, false, `${a}->${b} ${cls}`);
           unreachable++;
           continue;
         }
         assert.ok(got.found, `${a}->${b} ${cls} が見つからない`);
-        assert.ok(Math.abs(got.seconds - want) < 1e-6, `${a}->${b} ${cls} ${avoid}: ${got.seconds} != ${want}`);
+        assert.ok(Math.abs(got.seconds - want) < 1e-6, `${a}->${b} ${cls} ${avoid}/${avoidToll}: ${got.seconds} != ${want}`);
+        for (const e of got.edges) {
+          const f = g.edgeFlags[e];
+          if (avoid) assert.equal(f & F_MOTORWAY, 0, '使わない高速道路を通った');
+          if (avoidToll) assert.ok(!(f & F_TOLL) || f & F_MOTORWAY, '使わない有料道路を通った');
+        }
         // 経路の区間をたどると所要時間が合う・つながっている
         let t = 0;
         let cur = a;
@@ -133,7 +145,8 @@ test('A* の所要時間が Dijkstra と一致する（区分 3 つ・高速を�
       }
     }
   }
-  console.log(`比べた組 ${compared}・着けない組 ${unreachable}`);
+  console.log(`比べた組 ${compared}・着けない組 ${unreachable}・有料を避けて変わった組 ${tollChanged}`);
+  assert.ok(tollChanged > 10, `有料道路を避ける場面が少ない: ${tollChanged}`);
   assert.ok(compared > 200, `比べた組が少ない: ${compared}`);
 });
 

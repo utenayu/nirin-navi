@@ -18,6 +18,12 @@ on:
       jartic_pref:
         description: JARTIC 交通規制情報の都道府県（typeD_◯◯.zip の ◯◯）
         default: 'aichi'
+      address_pref:
+        description: 位置参照情報の都道府県コード（愛知 23）
+        default: '23'
+      isj_versions:
+        description: 位置参照情報の版「街区,大字町丁目」（令和 7 年度は 24.0a,19.0b。毎年変わる）
+        default: '24.0a,19.0b'
 
 permissions:
   contents: read
@@ -34,6 +40,8 @@ env:
   MAXZOOM: ${{ inputs.maxzoom }}
   LIMIT_MIB: ${{ inputs.limit_mib }}
   JARTIC_PREF: ${{ inputs.jartic_pref }}
+  ADDRESS_PREF: ${{ inputs.address_pref }}
+  ISJ_VERSIONS: ${{ inputs.isj_versions }}
 
 jobs:
   build:
@@ -105,6 +113,17 @@ jobs:
           python -u pipeline/jartic.py "data/jartic/typeD_$JARTIC_PREF.zip" out/graph out/alerts | grep -v '行（'
           cp "data/jartic/typeD_$JARTIC_PREF.json" out/alerts/jartic_source.json
 
+      - name: 住所の索引を作る（位置参照情報）
+        run: |
+          IFS=, read -r V_GAIKU V_OAZA <<< "$ISJ_VERSIONS"
+          python pipeline/fetch_address.py "$ADDRESS_PREF" "$V_GAIKU" "$V_OAZA" data/address
+          python pipeline/build_address.py "data/address/${ADDRESS_PREF}000-$V_GAIKU.zip" "data/address/${ADDRESS_PREF}000-$V_OAZA.zip" out/address
+
+      - name: 名前の索引を作る（OSM）
+        run: |
+          NAME="$(basename "$REGION")"
+          python -u pipeline/build_names.py "data/osm/$NAME.osm.pbf" out/names --bbox "$BBOX"
+
       - name: 結果をまとめる
         run: |
           python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
@@ -126,6 +145,15 @@ jobs:
           print('- 升 %d 個・%.1f MB' % (len(a['cells']), a['bytes'] / 1e6))
           for k, v in a['counts'].items():
               print('- %s: %d' % (k, v))
+          t = json.load(open('out/address/towns.json'))
+          cb = sum(os.path.getsize(os.path.join('out/address/c', f)) for f in os.listdir('out/address/c'))
+          print('## 住所（位置参照情報 %s）' % t['version'])
+          print('- 市区町村 %d・町字 %d・街区 %d・towns.json %.2f MB・市ごと計 %.1f MB' % (
+              len(t['cities']), len(t['towns']), sum(c[4] for c in t['cities']),
+              os.path.getsize('out/address/towns.json') / 1e6, cb / 1e6))
+          nm = json.load(open('out/names/names.json'))
+          print('## 名前（OSM）')
+          print('- %d 件・%.2f MB' % (len(nm['items']), os.path.getsize('out/names/names.json') / 1e6))
           EOF
           cat "$GITHUB_STEP_SUMMARY"
 
@@ -136,4 +164,6 @@ jobs:
             out/tiles
             out/graph
             out/alerts
+            out/address
+            out/names
           retention-days: 30

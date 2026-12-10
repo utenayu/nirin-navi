@@ -11,6 +11,11 @@ import { Announcer } from '../alerts/announcer.ts';
 import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
 import { simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, type VehicleClass } from '../route/astar.ts';
+import { RouteService, type LonLat, type Plan } from '../route/service.ts';
+import {
+  formatDistance, formatDuration, loadPrefs, PrefsPicker, savePrefs, SearchSheet,
+  type Dest, type RoutePrefs,
+} from './Destination.tsx';
 import { AlertSign, ALERT_TEXT, LimitSign } from './Signs.tsx';
 import { useGps, type Fix, type GpsState } from './useGps.ts';
 import { useWakeLock, type WakeState } from './useWakeLock.ts';
@@ -20,6 +25,9 @@ setWorkerUrl(workerUrl);
 const APP_BASE = new URL('.', location.href).href;
 const TILES_BASE = new URL('data/tiles/', APP_BASE).href;
 const ALERTS_BASE = new URL('data/alerts/', APP_BASE).href;
+const GRAPH_BASE = new URL('data/graph/', APP_BASE).href;
+const EMPTY_FC = { type: 'FeatureCollection' as const, features: [] };
+const LONG_PRESS_MS = 600;
 const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
 const FOLLOW_ZOOM = 16;
 // 模擬走行（室内での確かめ用）: ?sim=1 は一時停止へ近づく、?sim=2 は制限速度の区間を制限より速く走る
@@ -31,7 +39,16 @@ type Orient = 'course' | 'north';
 
 declare global {
   interface Window {
-    __nv?: { map: MlMap; store: ShardStore; alerts?: AlertStore; evaluation?: Evaluation; spoken?: string[] };
+    __nv?: {
+      map: MlMap;
+      store: ShardStore;
+      alerts?: AlertStore;
+      evaluation?: Evaluation;
+      spoken?: string[];
+      route?: RouteService;
+      plan?: Plan | null;
+      dest?: Dest | null;
+    };
   }
 }
 
@@ -110,9 +127,22 @@ export function App() {
   const [cls, setCls] = useState<VehicleClass>(loadClass);
   const [picking, setPicking] = useState(false);
   const [showCredit, setShowCredit] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [dest, setDest] = useState<Dest | null>(null);
+  const [prefs, setPrefs] = useState<RoutePrefs>(loadPrefs);
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [routeMsg, setRouteMsg] = useState<string | null>(null);
+  const routeSvc = useRef<Promise<RouteService> | null>(null);
+  const origin = useRef<LonLat | null>(null); // 目的地を決めたときの出発地
+  const originFixed = useRef(false); // 出発地が GPS の位置か（false は地図の中心の仮の位置）
+  const [originTick, setOriginTick] = useState(0);
+  const fixRef = useRef<Fix | undefined>(undefined);
+  const destMarker = useRef<Marker | null>(null);
+  const longPress = useRef<(ll: LonLat) => void>(() => {});
   const gps = useGps();
   const wake = useWakeLock();
   const fix = fixOf(gps.state);
+  fixRef.current = fix;
 
   // 地図を作る（1 回だけ）。
   useEffect(() => {
@@ -143,7 +173,46 @@ export function App() {
           if (ev.originalEvent) zoomTarget.current = m.getZoom();
         });
         m.on('error', (ev) => console.error('地図の誤り', ev.error));
-        m.once('load', () => setReady(true));
+        // 長押しで目的地（指を 10 px 以上動かしたら取り消す）。パソコンは右クリック
+        let lpTimer = 0;
+        let lpAt = { x: 0, y: 0 };
+        const cancelLp = () => window.clearTimeout(lpTimer);
+        m.on('touchstart', (ev) => {
+          cancelLp();
+          if (ev.originalEvent.touches.length !== 1) return;
+          lpAt = { x: ev.point.x, y: ev.point.y };
+          const ll = { lon: ev.lngLat.lng, lat: ev.lngLat.lat };
+          lpTimer = window.setTimeout(() => longPress.current(ll), LONG_PRESS_MS);
+        });
+        m.on('touchmove', (ev) => {
+          if (Math.hypot(ev.point.x - lpAt.x, ev.point.y - lpAt.y) > 10) cancelLp();
+        });
+        m.on('touchend', cancelLp);
+        m.on('touchcancel', cancelLp);
+        m.on('zoomstart', cancelLp);
+        m.on('contextmenu', (ev) => longPress.current({ lon: ev.lngLat.lng, lat: ev.lngLat.lat }));
+        m.once('load', () => {
+          // 経路の線（字の下に描く）
+          const firstSymbol = m.getStyle().layers.find((l) => l.type === 'symbol')?.id;
+          m.addSource('route', { type: 'geojson', data: EMPTY_FC });
+          m.addLayer(
+            {
+              id: 'route-casing', type: 'line', source: 'route',
+              layout: { 'line-join': 'round', 'line-cap': 'round' },
+              paint: { 'line-color': '#ffffff', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 7, 16, 16] },
+            },
+            firstSymbol,
+          );
+          m.addLayer(
+            {
+              id: 'route-line', type: 'line', source: 'route',
+              layout: { 'line-join': 'round', 'line-cap': 'round' },
+              paint: { 'line-color': '#6a1b9a', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4, 16, 10] },
+            },
+            firstSymbol,
+          );
+          setReady(true);
+        });
         mapRef.current = m;
         window.__nv = { ...window.__nv, map: m, store, spoken: spokenLog };
       } catch (err) {
@@ -216,9 +285,145 @@ export function App() {
     if (window.__nv) window.__nv.evaluation = ev;
   }, [alertStore, fix, started, cls, cellTick]);
 
+  // 道路網は最初に経路を探すときに読む
+  const getRouter = (): Promise<RouteService> => {
+    if (!routeSvc.current) {
+      routeSvc.current = RouteService.open(GRAPH_BASE);
+      routeSvc.current.then(
+        (r) => {
+          if (window.__nv) window.__nv.route = r;
+        },
+        () => (routeSvc.current = null),
+      );
+    }
+    return routeSvc.current;
+  };
+
+  const chooseDest = (d: Dest) => {
+    const map = mapRef.current;
+    origin.current = fix ? { lon: fix.lon, lat: fix.lat } : map ? { lon: map.getCenter().lng, lat: map.getCenter().lat } : null;
+    originFixed.current = !!fix;
+    // 現在地を取り始める（取れたら出発地を差し替えて探し直す）。模擬走行は「始める」まで位置が無い
+    if (!fix && !SIM) gps.start();
+    setDest(d);
+    setSearching(false);
+  };
+
+  // 仮の出発地（地図の中心）で探した後に現在地が取れたら、出発地を差し替える
+  useEffect(() => {
+    if (!fix || !dest || originFixed.current || started) return;
+    origin.current = { lon: fix.lon, lat: fix.lat };
+    originFixed.current = true;
+    setOriginTick((t) => t + 1);
+  }, [fix, dest, started]);
+  longPress.current = (ll) => chooseDest({ ...ll, label: '地図で選んだ場所' });
+
+  // 目的地の印
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !ready) return;
+    if (!dest) {
+      destMarker.current?.remove();
+      destMarker.current = null;
+      return;
+    }
+    if (!destMarker.current) {
+      const el = document.createElement('div');
+      el.className = 'dest-pin';
+      el.setAttribute('aria-label', '目的地');
+      destMarker.current = new Marker({ element: el, anchor: 'bottom' });
+    }
+    destMarker.current.setLngLat([dest.lon, dest.lat]).addTo(map);
+  }, [dest, ready]);
+
+  // 経路を探す（目的地・区分・設定が変わったとき）
+  useEffect(() => {
+    if (window.__nv) window.__nv.dest = dest;
+    if (!dest || !ready) {
+      setPlan(null);
+      setRouteMsg(null);
+      return;
+    }
+    let cancelled = false;
+    setRouteMsg('経路を探しています…');
+    const opt = { cls, avoidMotorway: !prefs.motorway, avoidToll: !prefs.toll };
+    void (async () => {
+      try {
+        const svc = await getRouter();
+        if (cancelled) return;
+        // 走行中は今の位置から（区分・設定を走行中に変えたとき）
+        const now = fixRef.current;
+        const from = started && now ? { lon: now.lon, lat: now.lat } : (origin.current ?? { lon: START[0], lat: START[1] });
+        const p = svc.plan(from, dest, opt);
+        if (cancelled) return;
+        setPlan(p);
+        setRouteMsg(p ? null : 'この区分で通れる経路が見つかりません');
+        if (p && !svc.hasShape) {
+          // 線の形を読んだら描き直す
+          void svc.loadShape().then(() => {
+            if (!cancelled) setPlan({ ...p, coords: [[p.from.lon, p.from.lat], ...svc.lineOf(p.result), [p.to.lon, p.to.lat]], detailed: true });
+          }, () => {});
+        }
+      } catch (err) {
+        if (!cancelled) setRouteMsg(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- started は探し直しのきっかけにしない
+  }, [dest, cls, prefs, ready, originTick]);
+
+  // 経路の線を描き、出発前は全体が見えるように寄せる
+  const fitted = useRef<Dest | null>(null);
+  useEffect(() => {
+    if (window.__nv) window.__nv.plan = plan;
+    const map = mapRef.current;
+    if (!map || !ready) return;
+    const src = map.getSource('route') as import('maplibre-gl').GeoJSONSource | undefined;
+    src?.setData(
+      plan
+        ? { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: plan.coords } }
+        : EMPTY_FC,
+    );
+    if (plan && !started && fitted.current !== dest) {
+      fitted.current = dest;
+      let [w, s, e, n] = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const [x, y] of plan.coords) {
+        w = Math.min(w, x);
+        e = Math.max(e, x);
+        s = Math.min(s, y);
+        n = Math.max(n, y);
+      }
+      setFollow(false);
+      // 開始の帯に隠れない所に収める（縦向きは帯が下、横向きは帯が左）
+      const mr = map.getContainer().getBoundingClientRect();
+      const st = document.querySelector('.start')?.getBoundingClientRect();
+      const pad = { top: 50, left: 30, right: 100, bottom: 30 };
+      if (st && st.width > 0) {
+        if (st.width < mr.width * 0.7) pad.left = Math.max(pad.left, st.right - mr.left + 20);
+        else pad.bottom = Math.max(pad.bottom, mr.bottom - st.top + 20);
+      }
+      // 余白が大きすぎると収められないので、地図の大きさの 8 割までに抑える
+      if (pad.left + pad.right > mr.width * 0.8) pad.left = Math.max(10, mr.width * 0.8 - pad.right);
+      if (pad.top + pad.bottom > mr.height * 0.8) pad.bottom = Math.max(10, mr.height * 0.8 - pad.top);
+      map.fitBounds([[w, s], [e, n]], { padding: pad, duration: 600 });
+    }
+  }, [plan, ready, started, dest]);
+
+  const changePrefs = (p: RoutePrefs) => {
+    setPrefs(p);
+    savePrefs(p);
+  };
+
   const begin = async () => {
     setStarted(true);
-    unlockSpeech(`${CLASS_RULES[cls].label}で案内を始めます`);
+    setFollow(true);
+    unlockSpeech(
+      plan && dest
+        ? `${CLASS_RULES[cls].label}で、${dest.label}まで案内します。およそ${formatDuration(plan.seconds)}です`
+        : `${CLASS_RULES[cls].label}で案内を始めます`,
+    );
     wake.enable();
     const map = mapRef.current;
     if (map && map.getZoom() < FOLLOW_ZOOM) {
@@ -284,6 +489,11 @@ export function App() {
             {CLASS_RULES[cls].label}
           </button>
         )}
+        {started && plan && dest && (
+          <div className="pill route-pill">
+            {dest.label}まで {formatDistance(plan.meters)}
+          </div>
+        )}
         {wakeMsg && <div className="pill warn">{wakeMsg}</div>}
         {loadError && <div className="pill bad">{loadError}</div>}
         {alertError && <div className="pill bad">{alertError}</div>}
@@ -335,16 +545,54 @@ export function App() {
         <div className="start">
           <p className="caution">走行中は画面を操作しないでください。案内は目安です。実際の標識と交通規制に従ってください。</p>
           <ClassPicker value={cls} onPick={pickClass} />
+          <div className="dest-row">
+            <button type="button" className="btn dest-btn" onClick={() => setSearching(true)} disabled={!ready}>
+              {dest ? (
+                <>
+                  <span className="dest-label">{dest.label}</span>
+                  <span className="dest-sub">
+                    {plan
+                      ? `${formatDistance(plan.meters)}・約 ${formatDuration(plan.seconds)}`
+                      : (routeMsg ?? '')}
+                  </span>
+                </>
+              ) : (
+                '目的地を探す'
+              )}
+            </button>
+            <button type="button" className="btn small-text" onClick={() => setPicking(true)}>
+              設定
+            </button>
+          </div>
           <button type="button" className="btn big accent" onClick={() => void begin()} disabled={!ready}>
             {ready ? (SIM ? '模擬走行を始める' : '走り始める') : '地図を読み込み中…'}
           </button>
         </div>
       )}
 
+      {searching && (
+        <SearchSheet
+          base={APP_BASE}
+          near={fix ? { lon: fix.lon, lat: fix.lat } : mapRef.current ? { lon: mapRef.current.getCenter().lng, lat: mapRef.current.getCenter().lat } : null}
+          onPick={chooseDest}
+          onClear={
+            dest
+              ? () => {
+                  setDest(null);
+                  setSearching(false);
+                }
+              : undefined
+          }
+          onClose={() => setSearching(false)}
+        />
+      )}
+
       {picking && (
-        <div className="sheet" role="dialog" aria-label="車両の区分を選ぶ">
+        <div className="sheet" role="dialog" aria-label="設定">
           <p className="sheet-title">車両の区分</p>
           <ClassPicker value={cls} onPick={pickClass} />
+          <p className="sheet-title">経路</p>
+          <PrefsPicker prefs={prefs} cls={cls} onChange={changePrefs} />
           <button type="button" className="btn big" onClick={() => setPicking(false)}>
             閉じる
           </button>
@@ -363,6 +611,11 @@ export function App() {
               <a href="https://www.jartic.or.jp/service/opendata/">https://www.jartic.or.jp/service/opendata/</a>
               ）を加工して作成
               {alertStore && <>（{alertStore.manifest.source.jartic}）</>}
+            </li>
+            <li>
+              住所: 出典：位置参照情報ダウンロードサービス（国土交通省）（
+              <a href="https://nlftp.mlit.go.jp/isj/">https://nlftp.mlit.go.jp/isj/</a>
+              ）。「位置参照情報ダウンロードサービス」（国土交通省）をもとに加工して作成
             </li>
             <li>
               地図の作成: <a href="https://protomaps.com">Protomaps</a>・Planetiler。字体 Noto Sans（SIL OFL）
