@@ -1,0 +1,10 @@
+// Cloudflare Workers の静的資料（static assets）として公開する。スクリプトは持たない（無料・無制限。公式
+// https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/ ）。
+// 上限: 1 ファイル 25 MiB・2 万ファイル。Range 要求には 200（全体）を返すので、地図と道路網は 20 MiB 以下に分けて丸ごと取り寄せる。
+{
+  "name": "nirin-navi",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist"
+  }
+}
