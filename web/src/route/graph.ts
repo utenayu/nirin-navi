@@ -34,6 +34,11 @@ export const F_MOTO = 1 << 2;
 export const F_MOTORWAY = 1 << 3;
 export const F_TOLL = 1 << 4;
 export const F_REVERSED = 1 << 6;
+/** 道路の種類の番号が入る位置（pipeline/graph_format.py の CLASS_SHIFT・HIGHWAY_CLASS と同じ） */
+export const CLASS_SHIFT = 8;
+export const roadClass = (flags: number): number => (flags >> CLASS_SHIFT) & 15;
+/** ランプ（motorway_link・trunk_link・primary_link・secondary_link・tertiary_link は偶数の 2〜10） */
+export const isLinkClass = (c: number): boolean => c >= 2 && c <= 10 && c % 2 === 0;
 
 type Ctor = { new (buf: ArrayBuffer, off: number, n: number): ArrayLike<number>; BYTES_PER_ELEMENT: number };
 const CTORS: Record<string, Ctor> = {

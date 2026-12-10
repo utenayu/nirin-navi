@@ -659,6 +659,26 @@ body,
 .police-badge.kahan {
   background: #d0021b;
 }
+/* 高速・有料道路の入口・出口・JCT（高速道路の標識の緑） */
+.guide-hw {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  align-items: baseline;
+  margin-top: 2px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  border: 2px solid #ffffff;
+  background: #0b7a3e;
+  color: #ffffff;
+  font-size: 17px;
+  font-weight: 800;
+}
+.guide-hw-dest,
+.guide-hw-dist {
+  font-size: 15px;
+  font-weight: 700;
+}
 .police-badge.now {
   outline: 3px solid #ffd400;
 }

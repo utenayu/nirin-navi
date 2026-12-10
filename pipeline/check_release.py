@@ -16,7 +16,7 @@ import sys
 
 NEED = [
     'tiles/manifest.json', 'graph/graph.json', 'graph/turns.json', 'alerts/manifest.json', 'alerts/segments.json',
-    'alerts/twostep.json', 'alerts/jartic_source.json', 'address/towns.json', 'names/names.json', 'pois/pois.json',
+    'alerts/twostep.json', 'alerts/jartic_source.json', 'address/towns.json', 'names/names.json', 'pois/pois.json', 'graph/motorway.json',
     'police/police.json',
 ]
 # 前の版より小さくなってよい割合（これより減ったら止める）
@@ -37,7 +37,7 @@ def check(root, prev=None):
         return problems
     g = load(root, 'graph/graph.json')
     core = g['files']['core']['sha256_gz']
-    for rel in ('alerts/segments.json', 'alerts/twostep.json', 'graph/turns.json'):
+    for rel in ('alerts/segments.json', 'alerts/twostep.json', 'graph/turns.json', 'graph/motorway.json'):
         sha = load(root, rel).get('source', {}).get('graph_core_sha256')
         if sha != core:
             problems.append('%s の道路網の指紋が違う（%s / 道路網 %s）' % (rel, sha, core))

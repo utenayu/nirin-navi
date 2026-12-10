@@ -52,6 +52,11 @@ env:
   ISJ_VERSIONS: ${{ inputs.isj_versions || '24.0a,19.0b' }}
   SITE: https://nirin-navi.instant-talk.workers.dev/
 
+# 同時に 2 つ動かさない（後から終わった古い方が新しいデータを上書きしないように、順番に待つ）
+concurrency:
+  group: build-data
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest

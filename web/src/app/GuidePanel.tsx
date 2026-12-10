@@ -92,6 +92,17 @@ export function GuidePanel({
             </>
           )}
         </div>
+        {next?.hw && (
+          <div className="guide-hw">
+            {next.hw === 'enter'
+              ? `${next.name ? `${next.name} ` : ''}入口${next.road ? `・${next.road}` : ''}`
+              : next.hw === 'exit'
+                ? `${next.name ? `${next.name} ` : ''}出口・${next.kind === 'slightRight' || next.kind === 'right' ? '右' : '左'}側`
+                : `${next.name ?? 'JCT'}・${next.kind === 'slightRight' || next.kind === 'right' ? '右' : '左'}方向`}
+            {next.dest && <span className="guide-hw-dest">{next.dest}方面</span>}
+            {far && <span className="guide-hw-dist">あと {formatDistance(state.toNext)}</span>}
+          </div>
+        )}
         {!far && next?.twostep && (
           <div className={`guide-twostep ${next.twostep}`}>{next.twostep === 'sure' ? '二段階右折' : '二段階右折かも'}</div>
         )}

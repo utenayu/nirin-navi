@@ -9,6 +9,10 @@
 使い方: python pipeline/build_graph.py 入力.osm.pbf 出力フォルダ --bbox 西,南,東,北 [--tmp 作業用フォルダ]
 出力: graph.bin.gz.000…（経路探索の核）、shape.bin.gz.000…（線の形）、graph.json（件数・大きさ・分けたファイル名）、
       turns.json（曲がる向きの規制。{"source": {"graph_core_sha256"}, "turns": [[経由の節点, 入る区間, 出る区間, only], …]}）
+      motorway.json（高速・有料道路の案内。2026-12-11）: {"source": {"graph_core_sha256"}, "names": [字…],
+        "segs": [[区間, 道の名前の番号, 方面の番号], …]（高速・自動車専用道路・有料道路の区間。番号が無ければ -1）,
+        "junctions": [[節点, 名前の番号, 番号の字], …]（OSM の highway=motorway_junction。○○IC・○○JCT）,
+        "tolls": [[経度e5, 緯度e5, 名前の番号], …]（barrier=toll_booth。料金所）}
       gzip -9 したものを --part-mib（既定 20）ごとに切る。Cloudflare Pages の 1 ファイル 25 MiB の上限のため
 """
 import argparse
@@ -96,10 +100,21 @@ def collect(pbf, bbox, tmp):
     oneway = array('b')
     speed = array('B')
     wids = array('q')
+    extra = {'winfo': {}, 'junctions': [], 'tolls': []}
     fp = (osmium.FileProcessor(pbf)
           .with_locations('sparse_file_array,%s' % os.path.join(tmp, 'nodes.idx'))
-          .with_filter(osmium.filter.KeyFilter('highway')))
+          .with_filter(osmium.filter.KeyFilter('highway', 'barrier')))
     for o in fp:
+        if o.is_node():
+            loc = o.location
+            if not loc.valid() or not (w <= loc.lon <= e and s <= loc.lat <= n):
+                continue
+            nm = o.tags.get('name:ja') or o.tags.get('name') or ''
+            if o.tags.get('highway') == 'motorway_junction':
+                extra['junctions'].append((o.id, nm, o.tags.get('ref') or ''))
+            elif o.tags.get('barrier') == 'toll_booth':
+                extra['tolls'].append((loc.lon, loc.lat, nm))
+            continue
         if not o.is_way():
             continue
         tags = o.tags
@@ -140,9 +155,15 @@ def collect(pbf, bbox, tmp):
         oneway.append(oneway_of(tags, hw))
         speed.append(speed_of(tags, hw))
         wids.append(o.id)
+        if f & (F_MOTORWAY | F_TOLL):
+            dest = (tags.get('destination') or '').replace(';', '・')
+            dref = (tags.get('destination:ref') or '').replace(';', '・')
+            name = tags.get('name:ja') or tags.get('name') or tags.get('ref') or ''
+            if name or dest or dref:
+                extra['winfo'][len(wids) - 1] = (name, dest or dref)
     return (np.frombuffer(refs, np.int64), np.frombuffer(lons, np.int32), np.frombuffer(lats, np.int32),
             np.frombuffer(offs, np.int64), np.frombuffer(flags, np.uint16), np.frombuffer(oneway, np.int8),
-            np.frombuffer(speed, np.uint8)), np.frombuffer(wids, np.int64)
+            np.frombuffer(speed, np.uint8)), np.frombuffer(wids, np.int64), extra
 
 
 def build(refs, lons, lats, offs, wflags, woneway, wspeed):
@@ -276,6 +297,38 @@ def restriction_turns(rels, wids, topo):
     return turns, st
 
 
+def motorway_info(extra, topo):
+    """高速・有料道路の案内の表（motorway.json の中身。source は呼ぶ側で足す）と件数。"""
+    names, index = [], {}
+
+    def ix(text):
+        if not text:
+            return -1
+        if text not in index:
+            index[text] = len(names)
+            names.append(text)
+        return index[text]
+
+    segs = []
+    winfo = extra['winfo']
+    for sid, wi in enumerate(topo['seg_way'].tolist()):
+        if wi in winfo:
+            name, dest = winfo[wi]
+            segs.append([sid, ix(name), ix(dest)])
+    node_osm = topo['node_osm']
+    junctions, off = [], 0
+    for osm_id, name, ref in extra['junctions']:
+        k = int(np.searchsorted(node_osm, osm_id))
+        if k < len(node_osm) and node_osm[k] == osm_id:
+            junctions.append([k, ix(name), ref])
+        else:
+            off += 1   # 道路網の節点でない（道の途中に置かれた）もの
+    junctions.sort()
+    tolls = sorted([int(round(x * 1e5)), int(round(y * 1e5)), ix(nm)] for x, y, nm in extra['tolls'])
+    st = {'segs': len(segs), 'junctions': len(junctions), 'junctions_not_node': off, 'tolls': len(tolls)}
+    return {'names': names, 'segs': segs, 'junctions': junctions, 'tolls': tolls}, st
+
+
 def write_split(path, arrays, header, part, part_mib):
     """part を書いて gzip し、part_mib ごとに切る（path.gz.000, .001, …）。端末はつなげてから解く。"""
     write_graph(path, arrays, header, part)
@@ -323,7 +376,7 @@ def main(argv=None):
         if a.tmp is None:
             shutil.rmtree(tmp, ignore_errors=True)
     t1 = time.time()
-    cols, wids = cols
+    cols, wids, extra = cols
     arrays, stats, topo = build(*cols)
     rels = read_restrictions(a.pbf)
     turns, tstats = restriction_turns(rels, wids, topo)
@@ -339,6 +392,11 @@ def main(argv=None):
     with open(os.path.join(a.out, 'turns.json'), 'w') as f:
         json.dump({'source': {'graph_core_sha256': stats['files']['core']['sha256_gz']}, 'turns': turns}, f,
                   separators=(',', ':'))
+    mw, mstats = motorway_info(extra, topo)
+    with open(os.path.join(a.out, 'motorway.json'), 'w', encoding='utf-8') as f:
+        json.dump({'source': {'graph_core_sha256': stats['files']['core']['sha256_gz']}, **mw}, f,
+                  ensure_ascii=False, separators=(',', ':'))
+    print('高速・有料道路の案内: %s' % mstats)
     print('曲がる向きの規制: %s' % tstats)
     print('道路網: way %(ways)d / 点 %(points)d / 節点 %(nodes)d / 区間 %(segments)d / 有向 %(edges)d' % stats)
     for part, info in stats['files'].items():

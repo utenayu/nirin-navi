@@ -2,7 +2,7 @@
 // 線の形（shape）は大きい（愛知で gzip 約 20 MB）ので、最初の経路を出した後に裏で読み、読めたら線を描き直す。
 
 import { CLASS_RULES, Router, type RouteOptions, type RouteResult } from './astar.ts';
-import { F_REVERSED, maybeGunzip, parseGraph, type Graph } from './graph.ts';
+import { F_MOTORWAY, F_REVERSED, maybeGunzip, parseGraph, type Graph } from './graph.ts';
 import { loadGraph, type GraphIndex } from './load.ts';
 
 export interface LonLat {
@@ -87,13 +87,13 @@ export class RouteService {
     return this.shapePromise;
   }
 
-  /** 座標に近い節点（その区分で出入りできるもの）を近い順に k 個。 */
-  nearest(p: LonLat, mask: number, k = 6): { node: number; meters: number }[] {
+  /** 座標に近い節点（その区分で出入りできるもの。need を渡せばその旗を持つ辺があるもの）を近い順に k 個。 */
+  nearest(p: LonLat, mask: number, k = 6, need = 0, maxM = SNAP_MAX): { node: number; meters: number }[] {
     const { nodeLon, nodeLat, csrOffset, edgeFlags } = this.graph;
     const x = p.lon * 1e7;
     const y = p.lat * 1e7;
     const cosLat = Math.cos((p.lat * Math.PI) / 180);
-    const lim = (SNAP_MAX / 0.0111195) ** 2; // 1e-7 度単位の距離の 2 乗
+    const lim = (maxM / 0.0111195) ** 2; // 1e-7 度単位の距離の 2 乗
     const best: { node: number; d: number }[] = [];
     for (let v = 0; v < nodeLon.length; v++) {
       const dx = (nodeLon[v] - x) * cosLat;
@@ -102,7 +102,7 @@ export class RouteService {
       if (d > lim || (best.length === k && d >= best[k - 1].d)) continue;
       let ok = false;
       for (let e = csrOffset[v], end = csrOffset[v + 1]; e < end; e++) {
-        if (edgeFlags[e] & mask) {
+        if (edgeFlags[e] & mask && (edgeFlags[e] & need) === need) {
           ok = true;
           break;
         }
@@ -120,18 +120,36 @@ export class RouteService {
    * 経路を探す。出発地・目的地それぞれ近い節点を何個か試す（近い点が孤立した短い道のことがあるため）。
    * 見つからなければ null。
    */
-  plan(from: LonLat, to: LonLat, opt: RouteOptions, heading?: number | null): Plan | null {
+  plan(from: LonLat, to: LonLat, opt: RouteOptions, heading?: number | null, onMotorway = false): Plan | null {
     const mask = CLASS_RULES[opt.cls].mask;
     let starts = this.nearest(from, mask, heading == null ? 6 : 12);
+    const mwStart = new Set<number>(); // 高速の上の前方の節点（そこまでの直線は高速の速さで見積もる）
     if (heading != null) {
       // 走行中に探し直すときは、進んでいる向きの前方（差が 90° 以内）の節点を先に試す（後ろの節点から出ると U ターンになる）
       const g = this.graph;
       const cosLat = Math.cos((from.lat * Math.PI) / 180);
+      const diff = (a: number, b: number) => Math.abs(((a - b + 540) % 360) - 180);
+      const brgTo = (ax: number, ay: number, v: number) =>
+        (Math.atan2((g.nodeLon[v] / 1e7 - ax) * Math.cos((ay * Math.PI) / 180), g.nodeLat[v] / 1e7 - ay) * 180) / Math.PI;
       const ahead = (v: number) => {
         const brg = (Math.atan2((g.nodeLon[v] / 1e7 - from.lon) * cosLat, g.nodeLat[v] / 1e7 - from.lat) * 180) / Math.PI;
-        return Math.abs(((brg - heading + 540) % 360) - 180) <= 90;
+        return diff(brg, heading) <= 90;
       };
       starts = [...starts.filter((s) => ahead(s.node)), ...starts.filter((s) => !ahead(s.node))];
+      if (onMotorway) {
+        // 高速の上で探し直すときは、前方 3 km 以内の高速の節点のうち、進む向きへ高速が続くもの（反対車線でない）から
+        // 先に試す。高速の節点は数百 m〜数 km おきなので、近くの一般道（高架の下）の節点より先にする
+        const goes = (v: number) => {
+          for (let e = g.csrOffset[v]; e < g.csrOffset[v + 1]; e++) {
+            const f = g.edgeFlags[e];
+            if (f & mask && f & F_MOTORWAY && diff(brgTo(g.nodeLon[v] / 1e7, g.nodeLat[v] / 1e7, g.edgeTo[e]), heading) <= 60) return true;
+          }
+          return false;
+        };
+        const mw = this.nearest(from, mask, 12, F_MOTORWAY, 3000).filter((s) => ahead(s.node) && goes(s.node)).slice(0, 3);
+        starts = [...mw, ...starts.filter((s) => !mw.some((m) => m.node === s.node))];
+        for (const m of mw) mwStart.add(m.node);
+      }
     }
     const ends = this.nearest(to, mask);
     for (const s of starts) {
@@ -139,14 +157,14 @@ export class RouteService {
         if (s.node === t.node) continue;
         const r = this.router.route(s.node, t.node, opt);
         if (!r.found) continue;
-        const walk = s.meters + t.meters; // 道までの直線（時速 20 km で見積もる）
+        const walk = s.meters + t.meters; // 道までの直線（時速 20 km で見積もる。高速の上の前方の節点までは 80 km）
         return {
           result: r, from, to,
           ...this.geometry(r, from, to),
           detailed: this.hasShape,
           heading: heading ?? null,
           meters: r.meters + walk,
-          seconds: r.seconds + walk / (20 / 3.6),
+          seconds: r.seconds + s.meters / ((mwStart.has(s.node) ? 80 : 20) / 3.6) + t.meters / (20 / 3.6),
         };
       }
     }

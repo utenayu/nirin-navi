@@ -20,6 +20,7 @@ def make(root, sha_turns=SHA, pois=2):
         'graph/graph.json': {'nodes': 10, 'files': {'core': {'sha256_gz': SHA, 'parts': ['graph.bin.gz.000']},
                                                     'shape': {'sha256_gz': 'b' * 64, 'parts': ['shape.bin.gz.000']}}},
         'graph/turns.json': {'source': {'graph_core_sha256': sha_turns}, 'turns': [[1, 2, 3, 0]]},
+        'graph/motorway.json': {'source': {'graph_core_sha256': SHA}, 'names': [], 'segs': [], 'junctions': [], 'tolls': []},
         'alerts/manifest.json': {},
         'alerts/segments.json': {'source': {'graph_core_sha256': SHA}},
         'alerts/twostep.json': {'source': {'graph_core_sha256': SHA}},

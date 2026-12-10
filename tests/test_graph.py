@@ -25,12 +25,19 @@ NODES = {
     13: (35.030, 137.030), 14: (35.031, 137.030),
     15: (35.0135, 137.010), 16: (35.014, 137.010),
     90: (36.500, 138.500), 91: (36.501, 138.500),
+    92: (35.040, 137.040),
+}
+# 点の印（高速・有料道路の案内: インター・料金所）。92 はどの道にも無いインター（道路網の節点にならない）
+NODE_TAGS = {
+    7: {'highway': 'motorway_junction', 'name': 'テストIC', 'ref': '5'},
+    15: {'barrier': 'toll_booth', 'name': 'テスト料金所'},
+    92: {'highway': 'motorway_junction', 'name': '浮いたJCT'},
 }
 WAYS = [
     (101, [1, 2, 3, 4], {'highway': 'residential'}),                 # 2 と 3 で分かれる・両方向
     (102, [5, 2, 6], {'highway': 'primary', 'oneway': 'yes'}),       # 一方通行
-    (103, [7, 8], {'highway': 'motorway'}),                          # 高速（一方通行の扱い）
-    (104, [8, 9], {'highway': 'trunk', 'motorroad': 'yes'}),         # 自動車専用道路
+    (103, [7, 8], {'highway': 'motorway', 'name': '東名高速道路'}),  # 高速（一方通行の扱い）
+    (104, [8, 9], {'highway': 'trunk', 'motorroad': 'yes', 'destination': '小牧;一宮'}),  # 自動車専用道路
     (105, [9, 10], {'highway': 'residential', 'moped': 'no'}),       # 原付一種だけ不可
     (106, [11, 12], {'highway': 'service', 'service': 'parking_aisle'}),  # 入れない
     (107, [13, 14], {'highway': 'track'}),                           # 入れない
@@ -56,7 +63,8 @@ def write_osm(path):
     with open(path, 'w') as f:
         f.write("<?xml version='1.0' encoding='UTF-8'?>\n<osm version='0.6'>\n")
         for i, (lat, lon) in sorted(NODES.items()):
-            f.write("<node id='%d' version='1' lat='%.7f' lon='%.7f'/>\n" % (i, lat, lon))
+            tags = ''.join("<tag k='%s' v='%s'/>" % kv for kv in NODE_TAGS.get(i, {}).items())
+            f.write("<node id='%d' version='1' lat='%.7f' lon='%.7f'>%s</node>\n" % (i, lat, lon, tags))
         for wid, nds, tags in WAYS:
             f.write("<way id='%d' version='1'>" % wid)
             for n in nds:
@@ -88,6 +96,8 @@ class GraphTest(unittest.TestCase):
             cls.info = json.load(f)
         with open(os.path.join(out, 'turns.json')) as f:
             cls.turns = json.load(f)
+        with open(os.path.join(out, 'motorway.json'), encoding='utf-8') as f:
+            cls.mw = json.load(f)
         cls.g = {}
         for part in ('core', 'shape'):
             fi = cls.info['files'][part]
@@ -199,6 +209,17 @@ class GraphTest(unittest.TestCase):
         st = self.info['turns']
         self.assertEqual(st['relations'], 5)  # 1004（二輪は除外）は読まない
         self.assertEqual((st['used'], st['not_end'], st['no_way']), (3, 1, 1))
+
+    def test_motorway(self):
+        mw = self.mw
+        self.assertEqual(mw['source']['graph_core_sha256'], self.info['files']['core']['sha256_gz'])
+        nm = mw['names']
+        segs = {s: (nm[a] if a >= 0 else None, nm[b] if b >= 0 else None) for s, a, b in mw['segs']}
+        # 高速の名前・自動車専用道路の方面（; は ・ に）。一般道（residential など）は入れない
+        self.assertEqual(segs, {self.seg_between(7, 8): ('東名高速道路', None), self.seg_between(8, 9): (None, '小牧・一宮')})
+        # 道路網の節点のインターだけ（道の無いインターは数だけ）
+        self.assertEqual([[j[0], nm[j[1]], j[2]] for j in mw['junctions']], [[self.node_of(7), 'テストIC', '5']])
+        self.assertEqual([[t[0], t[1], nm[t[2]]] for t in mw['tolls']], [[13701000, 3501350, 'テスト料金所']])
 
     def test_excluded(self):
         lats = set(self.g['node_lat'].tolist())

@@ -15,6 +15,7 @@ import { addPoiLayers, CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, 
 import { Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
 import { blockedEdges, segmentBits, type SegmentsJson } from '../route/restrict.ts';
 import { RoadMatcher, type Match } from '../alerts/roadmatch.ts';
+import { MotorwayIndex, motorwayProfile, type MotorwayJson } from '../route/motorway.ts';
 import { RouteService, type LonLat, type Plan } from '../route/service.ts';
 import { GuidePanel } from './GuidePanel.tsx';
 import {
@@ -79,6 +80,7 @@ declare global {
       reroutes?: number;
       alts?: Plan[];
       turns?: { rules: number; mismatched: boolean } | null;
+      motorway?: { junctions: number; tolls: number; mismatched: boolean };
       pois?: number;
       cameras?: number;
       parking?: number;
@@ -224,6 +226,8 @@ export function App({ data }: { data: DataChoice }) {
   const [showPois, setShowPois] = useState(() => localStorage.getItem(POI_KEY) !== '0');
   const [cancelArm, setCancelArm] = useState(false); // 案内の終了をもう一度押して決める間
   const turnsRef = useRef<Promise<TurnIndex | null> | null>(null);
+  const motorwayRef = useRef<Promise<MotorwayIndex | null> | null>(null);
+  const mwIndex = useRef<MotorwayIndex | null>(null); // 高速・有料道路の案内の表（読めたら）
   const announceGuide = useRef(false); // 走行中に目的地を決めたら、案内の始まりを言う
   const firstFix = useRef(false);
   const [poiPick, setPoiPick] = useState<{ lon: number; lat: number; k: number; name: string; info: string } | null>(null);
@@ -635,6 +639,29 @@ export function App({ data }: { data: DataChoice }) {
     return segments.current;
   };
 
+  // 高速・有料道路の案内の表（道路網と同じ時に作る motorway.json）。道路網と作った版が違えば使わない
+  const getMotorway = (svc: RouteService): Promise<MotorwayIndex | null> => {
+    if (!motorwayRef.current) {
+      motorwayRef.current = fetch(new URL('motorway.json', GRAPH_BASE))
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`motorway.json を取り寄せられません（${r.status}）`))))
+        .then((d: MotorwayJson) => {
+          const ok = d.source?.graph_core_sha256 === svc.index.files.core.sha256_gz;
+          if (window.__nv) window.__nv.motorway = { junctions: d.junctions.length, tolls: d.tolls.length, mismatched: !ok };
+          if (!ok) {
+            console.warn('高速・有料道路の案内の表が道路網と別の版なので使いません');
+            return null;
+          }
+          mwIndex.current = new MotorwayIndex(d);
+          return mwIndex.current;
+        })
+        .catch((err) => {
+          console.warn('高速・有料道路の案内の表を読めません（名前なしで案内します）', err);
+          return null;
+        });
+    }
+    return motorwayRef.current;
+  };
+
   // OSM の右左折禁止（道路網と同じ時に作る turns.json）。道路網と作った版が違えば使わない
   const getTurns = (svc: RouteService): Promise<TurnIndex | null> => {
     if (!turnsRef.current) {
@@ -777,6 +804,7 @@ export function App({ data }: { data: DataChoice }) {
           cls === 'moped' ? getTwoStep(svc) : null,
           getSegments(svc),
           getTurns(svc),
+          getMotorway(svc),
         ]);
         if (cancelled) return;
         // 規制は探すときの時刻と区分で効くものだけ（7〜9 時の一方通行など）
@@ -786,7 +814,9 @@ export function App({ data }: { data: DataChoice }) {
         const now = fixRef.current;
         const from = started && now ? { lon: now.lon, lat: now.lat } : (origin.current ?? { lon: START[0], lat: START[1] });
         const fullOpt = { ...opt, twostep: ts?.sure, blocked: blocked?.blocked, turns: turns ?? undefined };
-        const p = svc.plan(from, dest, fullOpt, started && now ? now.heading : null);
+        // 高速の上で外れたときは、高速の節点から探し直す（高架の下の一般道から出ない）
+        const onMw = started && !!now && !!guideRef.current?.onMotorway;
+        const p = svc.plan(from, dest, fullOpt, started && now ? now.heading : null, onMw);
         if (cancelled) return;
         planRestricted.current = !!blocked;
         setPlan(p);
@@ -836,8 +866,8 @@ export function App({ data }: { data: DataChoice }) {
       setGuideState(null);
       return;
     }
-    const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined);
-    const g = new Guide(plan, items);
+    const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined, mwIndex.current);
+    const g = new Guide(plan, items, motorwayProfile(svc.graph, plan, CLASS_RULES[cls].mask, mwIndex.current));
     if (!guideRef.current && announceGuide.current && dest) {
       announceGuide.current = false;
       say(`${dest.label}まで案内します。およそ${formatDuration(plan.seconds)}です`, true);
