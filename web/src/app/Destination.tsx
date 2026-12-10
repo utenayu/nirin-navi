@@ -35,11 +35,11 @@ let addrPromise: Promise<AddressIndex> | null = null;
 let namesPromise: Promise<NameIndex> | null = null;
 function indexes(base: string): [Promise<AddressIndex>, Promise<NameIndex>] {
   if (!addrPromise) {
-    addrPromise = AddressIndex.open(new URL('data/address/', base).href);
+    addrPromise = AddressIndex.open(new URL('address/', base).href);
     addrPromise.catch(() => (addrPromise = null));
   }
   if (!namesPromise) {
-    namesPromise = NameIndex.open(new URL('data/names/names.json', base).href);
+    namesPromise = NameIndex.open(new URL('names/names.json', base).href);
     namesPromise.catch(() => (namesPromise = null));
   }
   return [addrPromise, namesPromise];

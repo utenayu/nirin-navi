@@ -1,5 +1,6 @@
 // 端末の中で動く経路探索（A*）。所要時間（秒）を最小にする。
-// 二段階右折の重み（twostep）と、JARTIC の一方通行・通行止め（blocked）を入れられる。曲がる向きの規制はまだ。
+// 二段階右折の重み（twostep）、JARTIC の一方通行・通行止め（blocked）、OSM の右左折禁止（turns）を入れられる。
+// 別の経路を探すときは、前に出した経路の区間を重く見る（segPenalty）。所要時間（seconds）は重みを除いた値。
 
 import { F_MOPED, F_MOTO, F_MOTORWAY, F_SMALL, F_TOLL, type Graph } from './graph.ts';
 
@@ -24,6 +25,37 @@ export interface RouteOptions {
   twostepPenalty?: number;
   /** 通れない辺（1 = 通れない）。JARTIC の一方通行・通行止めのうち、今の時刻と区分に効くもの（restrict.ts） */
   blocked?: Uint8Array;
+  /** 曲がる向きの規制（経由の節点 → [入る区間, 出る区間, only]）。turns.json から turnIndex で作る */
+  turns?: TurnIndex;
+  /** 区間ごとの重みの倍率（別の経路を探すとき。1 より大きいと避ける）。所要時間には入れない */
+  segPenalty?: Float32Array;
+}
+
+/** 曲がる向きの規制の表。only が 1 の規則は「その区間から入ったら、出る区間はこれだけ」。 */
+export type TurnIndex = Map<number, [number, number, number][]>;
+
+/** turns.json の [経由の節点, 入る区間, 出る区間, only] から表を作る。 */
+export function turnIndex(turns: [number, number, number, number][]): TurnIndex {
+  const m: TurnIndex = new Map();
+  for (const [via, from, to, only] of turns) {
+    let l = m.get(via);
+    if (!l) m.set(via, (l = []));
+    l.push([from, to, only]);
+  }
+  return m;
+}
+
+/** 節点 via に区間 fromSeg から入って、区間 toSeg へ出るのを規制が禁じるか。 */
+export function turnForbidden(rules: [number, number, number][], fromSeg: number, toSeg: number): boolean {
+  let only = false;
+  for (const [f, t, o] of rules) {
+    if (f !== fromSeg) continue;
+    if (o) {
+      if (t === toSeg) return false;
+      only = true;
+    } else if (t === toSeg) return true;
+  }
+  return only;
 }
 
 /** 節点 a から b への向き（度、北が 0 で右回り）。 */
@@ -61,6 +93,7 @@ const M_PER_E7 = 111195 / 1e7; // 緯度 1e-7 度あたりのメートル
 export class Router {
   private readonly g: Graph;
   private readonly gScore: Float64Array;
+  private readonly pure: Float64Array; // 重み（segPenalty）を除いた所要時間
   private readonly parentEdge: Int32Array;
   private readonly parentNode: Int32Array;
   private readonly closed: Uint8Array;
@@ -75,6 +108,7 @@ export class Router {
     this.g = g;
     const n = g.nodeLon.length;
     this.gScore = new Float64Array(n).fill(Infinity);
+    this.pure = new Float64Array(n);
     this.parentEdge = new Int32Array(n).fill(-1);
     this.parentNode = new Int32Array(n).fill(-1);
     this.closed = new Uint8Array(n);
@@ -175,11 +209,13 @@ export class Router {
     const ts = opt.twostep && opt.twostep.size ? opt.twostep : undefined;
     const tsPenalty = opt.twostepPenalty ?? 60;
     const blocked = opt.blocked;
+    const turns = opt.turns && opt.turns.size ? opt.turns : undefined;
+    const segPenalty = opt.segPenalty;
     const mask = rule.mask;
     const cap = rule.capKmh;
     const vmax = this.vmax(mask, cap, avoid, avoidToll);
     const g = this.g;
-    const { nodeLon, nodeLat, csrOffset, edgeTo, edgeLenDm, edgeFlags, edgeSpeed } = g;
+    const { nodeLon, nodeLat, csrOffset, edgeTo, edgeLenDm, edgeFlags, edgeSpeed, edgeSeg } = g;
     const tLon = nodeLon[dst];
     const tLat = nodeLat[dst];
     const cosLat = Math.cos((tLat / 1e7) * (Math.PI / 180));
@@ -191,6 +227,7 @@ export class Router {
 
     this.reset();
     this.gScore[src] = 0;
+    this.pure[src] = 0;
     this.touch(src);
     this.push(src, h(src));
     let settled = 0;
@@ -205,6 +242,10 @@ export class Router {
         break;
       }
       const gu = this.gScore[u];
+      const pu = this.pure[u];
+      // 曲がる向きの規制（入ってきた区間で決まる）
+      const tRules = turns && this.parentEdge[u] >= 0 ? turns.get(u) : undefined;
+      const inSeg = tRules ? edgeSeg[this.parentEdge[u]] : -1;
       // 二段階右折の交差点に、決まった向きから入ったか（入ってきた節点から向きを測る）
       let tsIn = -1;
       const tsList = ts && this.parentNode[u] >= 0 ? ts.get(u) : undefined;
@@ -215,14 +256,17 @@ export class Router {
       for (let e = csrOffset[u], end = csrOffset[u + 1]; e < end; e++) {
         const f = edgeFlags[e];
         if (!(f & mask) || avoided(f, avoid, avoidToll) || (blocked && blocked[e])) continue;
+        if (tRules && turnForbidden(tRules, inSeg, edgeSeg[e])) continue;
         const v = edgeTo[e];
         if (this.closed[v]) continue;
         const speed = Math.min(edgeSpeed[e], cap) / 3.6;
-        let ng = gu + edgeLenDm[e] / 10 / speed;
-        if (tsIn >= 0 && isRightTurn(tsIn, nodeBearing(g, u, v))) ng += tsPenalty;
+        let cost = edgeLenDm[e] / 10 / speed;
+        if (tsIn >= 0 && isRightTurn(tsIn, nodeBearing(g, u, v))) cost += tsPenalty;
+        const ng = gu + (segPenalty ? cost * segPenalty[edgeSeg[e]] : cost);
         if (ng < this.gScore[v]) {
           if (this.gScore[v] === Infinity) this.touch(v);
           this.gScore[v] = ng;
+          this.pure[v] = pu + cost;
           this.parentEdge[v] = e;
           this.parentNode[v] = u;
           this.push(v, ng + h(v));
@@ -246,7 +290,7 @@ export class Router {
     }
     return {
       found, nodes, edges, meters, settled,
-      seconds: found ? this.gScore[dst] : Infinity,
+      seconds: found ? this.pure[dst] : Infinity,
       ms: performance.now() - t0,
     };
   }

@@ -10,7 +10,8 @@ import { evaluate, type Evaluation } from '../alerts/engine.ts';
 import { Announcer } from '../alerts/announcer.ts';
 import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
 import { simPathAlongOneway, simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
-import { CLASS_RULES, type VehicleClass } from '../route/astar.ts';
+import { CLASS_RULES, turnIndex, type TurnIndex, type VehicleClass } from '../route/astar.ts';
+import { addPoiLayers, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
 import { Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
 import { blockedEdges, segmentBits, type SegmentsJson } from '../route/restrict.ts';
 import { RoadMatcher, type Match } from '../alerts/roadmatch.ts';
@@ -23,13 +24,15 @@ import {
 import { AlertSign, ALERT_TEXT, LimitSign } from './Signs.tsx';
 import { useGps, type Fix, type GpsState } from './useGps.ts';
 import { useWakeLock, type WakeState } from './useWakeLock.ts';
+import {
+  checkLatest, deleteSaved, pruneDataCaches, saveAll, storageEstimate,
+  type DataChoice, type DataCurrent, type SavedData, type SaveProgress,
+} from './dataver.ts';
+import { updater } from './updates.ts';
 
 setWorkerUrl(workerUrl);
 
 const APP_BASE = new URL('.', location.href).href;
-const TILES_BASE = new URL('data/tiles/', APP_BASE).href;
-const ALERTS_BASE = new URL('data/alerts/', APP_BASE).href;
-const GRAPH_BASE = new URL('data/graph/', APP_BASE).href;
 const EMPTY_FC = { type: 'FeatureCollection' as const, features: [] };
 const LONG_PRESS_MS = 600;
 const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
@@ -46,6 +49,8 @@ const SIM_X = Math.min(8, Math.max(0.5, Number(PARAMS.get('x')) || 1));
 const SIM_DEST = { lon: 136.89925, lat: 35.18405, label: '名古屋城' };
 const REROUTE_MS = 8000; // 探し直しの間をこれだけ空ける
 const CLASS_KEY = 'nirin-navi:class';
+const POI_KEY = 'go2:pois'; // コンビニ・ガソリンスタンドの印を出すか（'0' で出さない）
+const OPEN_ZOOM = 15; // 開いて現在地が取れたときの拡大率
 const CLASSES: VehicleClass[] = ['moped', 'small', 'moto'];
 
 type Orient = 'course' | 'north';
@@ -69,8 +74,21 @@ declare global {
       matcherMs?: number;
       matcherBlockMs?: number;
       reroutes?: number;
+      alts?: Plan[];
+      turns?: { rules: number; mismatched: boolean } | null;
+      pois?: number;
     };
   }
+}
+
+/** バイト数を MB（10^6 バイト）で */
+function mb(bytes: number): string {
+  return (bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0) + ' MB';
+}
+
+/** 保存の進み（%） */
+function pct(p: SaveProgress): number {
+  return Math.round((p.done / Math.max(1, p.total)) * 100);
 }
 
 function gpsLabel(s: GpsState): string {
@@ -129,7 +147,42 @@ function ClassPicker({ value, onPick }: { value: VehicleClass; onPick: (c: Vehic
   );
 }
 
-export function App() {
+/**
+ * 経路ごとに所要時間の字を置く点。ほかの経路からいちばん離れた点を選ぶ（重なった所に置くとどれの字か分からない）。
+ * 各経路を 40 点ほどに間引いて比べる。
+ */
+function labelSpots(routes: [number, number][][]): [number, number][] {
+  const sample = (c: [number, number][]) => {
+    const step = Math.max(1, Math.floor(c.length / 40));
+    const out: [number, number][] = [];
+    for (let i = step; i < c.length - step; i += step) out.push(c[i]);
+    return out.length ? out : [c[Math.floor(c.length / 2)]];
+  };
+  const pts = routes.map(sample);
+  return pts.map((mine, k) => {
+    let best = mine[Math.floor(mine.length / 2)];
+    let bestD = -1;
+    for (const p of mine) {
+      let d = Infinity;
+      pts.forEach((other, j) => {
+        if (j === k) return;
+        for (const q of other) d = Math.min(d, (p[0] - q[0]) ** 2 * 0.67 + (p[1] - q[1]) ** 2);
+      });
+      if (d > bestD) {
+        bestD = d;
+        best = p;
+      }
+    }
+    return best;
+  });
+}
+
+export function App({ data }: { data: DataChoice }) {
+  // データの元（公開先では data/<版>/。dataver.ts が決める）
+  const TILES_BASE = new URL('tiles/', data.root).href;
+  const ALERTS_BASE = new URL('alerts/', data.root).href;
+  const GRAPH_BASE = new URL('graph/', data.root).href;
+  const POIS_URL = new URL('pois/pois.json', data.root).href;
   const box = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
   const markerRef = useRef<Marker | null>(null);
@@ -152,6 +205,27 @@ export function App() {
   const [dest, setDest] = useState<Dest | null>(null);
   const [prefs, setPrefs] = useState<RoutePrefs>(loadPrefs);
   const [plan, setPlan] = useState<Plan | null>(null);
+  const [alts, setAlts] = useState<Plan[]>([]); // 出発前に選べる経路（先頭がいちばん速い）
+  const [showPois, setShowPois] = useState(() => localStorage.getItem(POI_KEY) !== '0');
+  const [cancelArm, setCancelArm] = useState(false); // 案内の終了をもう一度押して決める間
+  const turnsRef = useRef<Promise<TurnIndex | null> | null>(null);
+  const announceGuide = useRef(false); // 走行中に目的地を決めたら、案内の始まりを言う
+  const firstFix = useRef(false);
+  const [poiPick, setPoiPick] = useState<{ lon: number; lat: number; k: number; name: string } | null>(null);
+  const showPoisRef = useRef(showPois);
+  showPoisRef.current = showPois;
+  const pickAlt = useRef<(i: number) => void>(() => {});
+  // 段階 4: アプリの新しい版・地図データの保存
+  const [, setUpdTick] = useState(0);
+  const [ver, setVer] = useState<{ app: string; built: string } | null>(null);
+  const [latest, setLatest] = useState<DataCurrent | null>(data.latest);
+  const [saved, setSaved] = useState<SavedData | null>(data.saved);
+  const [saving, setSaving] = useState<SaveProgress | null>(null);
+  const [saveMsg, setSaveMsg] = useState<string | null>(null);
+  const [checkMsg, setCheckMsg] = useState<string | null>(null);
+  const [estimate, setEstimate] = useState<{ usage: number; quota: number } | null>(null);
+  const [dataNoticeOff, setDataNoticeOff] = useState(false);
+  const [dataChanged, setDataChanged] = useState(false); // 保存していない人: 開いている間に公開先の版が変わった
   const [routeMsg, setRouteMsg] = useState<string | null>(null);
   const routeSvc = useRef<Promise<RouteService> | null>(null);
   const origin = useRef<LonLat | null>(null); // 目的地を決めたときの出発地
@@ -235,9 +309,35 @@ export function App() {
         m.on('zoomstart', cancelLp);
         m.on('contextmenu', (ev) => longPress.current({ lon: ev.lngLat.lng, lat: ev.lngLat.lat }));
         m.once('load', () => {
-          // 経路の線（字の下に描く）
+          // 経路の線（字の下に描く）。選べる別の経路は灰色で、選んだ経路の下に描く
           const firstSymbol = m.getStyle().layers.find((l) => l.type === 'symbol')?.id;
+          const round = { 'line-join': 'round', 'line-cap': 'round' } as const;
+          m.addSource('route-alt', { type: 'geojson', data: EMPTY_FC });
+          m.addLayer(
+            {
+              id: 'route-alt-casing', type: 'line', source: 'route-alt', layout: round,
+              paint: { 'line-color': '#ffffff', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 6, 16, 14] },
+            },
+            firstSymbol,
+          );
+          m.addLayer(
+            {
+              id: 'route-alt-line', type: 'line', source: 'route-alt', layout: round,
+              paint: { 'line-color': '#8a90a0', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 3.5, 16, 8] },
+            },
+            firstSymbol,
+          );
+          // 指で押しやすいように、見えない太い線で押されたかを見る
+          m.addLayer(
+            { id: 'route-alt-hit', type: 'line', source: 'route-alt', layout: round, paint: { 'line-color': '#000000', 'line-opacity': 0, 'line-width': 28 } },
+            firstSymbol,
+          );
+          m.on('click', 'route-alt-hit', (ev) => {
+            const i = ev.features?.[0]?.properties?.i;
+            if (typeof i === 'number') pickAlt.current(i);
+          });
           m.addSource('route', { type: 'geojson', data: EMPTY_FC });
+          m.addSource('route-alt-label', { type: 'geojson', data: EMPTY_FC });
           m.addLayer(
             {
               id: 'route-casing', type: 'line', source: 'route',
@@ -254,6 +354,41 @@ export function App() {
             },
             firstSymbol,
           );
+          // 経路ごとの所要時間（線の真ん中に字で出す。いちばん上に描く）
+          m.addLayer({
+            id: 'route-alt-label', type: 'symbol', source: 'route-alt-label',
+            layout: {
+              'symbol-placement': 'point',
+              'text-field': ['get', 'label'],
+              'text-font': ['Noto Sans Medium'],
+              'text-size': 14,
+              'text-allow-overlap': true,
+            },
+            paint: {
+              'text-color': ['case', ['get', 'sel'], '#6a1b9a', '#3b3f4a'],
+              'text-halo-color': '#ffffff',
+              'text-halo-width': 2.4,
+            },
+          });
+          // コンビニ・ガソリンスタンド（読めなければ出さない）
+          void fetch(POIS_URL)
+            .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`pois.json を取り寄せられません（${r.status}）`))))
+            .then((d: PoisJson) => {
+              if (!mapRef.current) return;
+              addPoiLayers(m, poisToGeoJSON(d), showPoisRef.current);
+              if (window.__nv) window.__nv.pois = d.items.length;
+            })
+            .catch((err) => console.warn('コンビニ・ガソリンスタンドの印を読めません', err));
+          m.on('click', POI_LAYERS[0], (ev) => {
+            const f = ev.features?.[0];
+            if (!f || f.geometry.type !== 'Point') return;
+            const [lon, lat] = f.geometry.coordinates as [number, number];
+            setPoiPick({ lon, lat, k: Number(f.properties?.k ?? 0), name: String(f.properties?.name ?? '') });
+          });
+          for (const id of ['route-alt-hit', POI_LAYERS[0]]) {
+            m.on('mouseenter', id, () => (m.getCanvas().style.cursor = 'pointer'));
+            m.on('mouseleave', id, () => (m.getCanvas().style.cursor = ''));
+          }
           setReady(true);
         });
         mapRef.current = m;
@@ -269,6 +404,35 @@ export function App() {
     };
   }, []);
 
+  // アプリの版・新しい版の知らせ・地図データの新しい版
+  useEffect(() => {
+    void fetch(new URL('version.json', APP_BASE))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((v) => v && setVer(v))
+      .catch(() => {});
+    const onState = () => setUpdTick((t) => t + 1);
+    updater?.addEventListener('state', onState);
+    // 保存した版を使っているときは、公開先に新しい版が出ていないかを裏で確かめる
+    if (data.saved) void checkLatest(APP_BASE).then((c) => c && setLatest(c));
+    // 使っていない版のデータの保存場所を消す
+    void pruneDataCaches([data.version, data.saved?.version ?? null]);
+    // 画面に戻ったら、公開先の版が変わっていないか確かめる（開いたままだと古い版のファイルを取りに行くため）
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || !data.version) return;
+      void checkLatest(APP_BASE).then((c) => {
+        if (!c) return;
+        setLatest(c);
+        if (!data.saved && c.version !== data.version) setDataChanged(true);
+      });
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      updater?.removeEventListener('state', onState);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 開いたときに 1 回
+  }, []);
+
   // 交通規制の目録を読む（1 回だけ）。
   useEffect(() => {
     AlertStore.open(ALERTS_BASE).then(
@@ -279,6 +443,20 @@ export function App() {
       (err) => setAlertError(err instanceof Error ? err.message : String(err)),
     );
   }, []);
+
+  // 開いたら現在地を取り始める（模擬走行は「始める」まで位置が無い）
+  useEffect(() => {
+    if (!SIM) gps.start();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 開いたときに 1 回
+  }, []);
+
+  // 最初に位置が取れたら、その場所へ寄せて少し拡大する（目的地を選んだ後は経路の全体を見せるので寄せない）
+  useEffect(() => {
+    if (!fix || firstFix.current) return;
+    firstFix.current = true;
+    if (!started && !dest && zoomTarget.current === null) zoomTarget.current = OPEN_ZOOM;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 最初の位置のときだけ
+  }, [fix]);
 
   // 自分の位置の印と、追従。
   useEffect(() => {
@@ -403,6 +581,29 @@ export function App() {
     return segments.current;
   };
 
+  // OSM の右左折禁止（道路網と同じ時に作る turns.json）。道路網と作った版が違えば使わない
+  const getTurns = (svc: RouteService): Promise<TurnIndex | null> => {
+    if (!turnsRef.current) {
+      turnsRef.current = fetch(new URL('turns.json', GRAPH_BASE))
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`turns.json を取り寄せられません（${r.status}）`))))
+        .then((d: { source?: { graph_core_sha256?: string }; turns: [number, number, number, number][] }) => {
+          const ok = d.source?.graph_core_sha256 === svc.index.files.core.sha256_gz;
+          if (window.__nv) window.__nv.turns = { rules: d.turns.length, mismatched: !ok };
+          if (!ok) {
+            console.warn('右左折禁止の表が道路網と別の版なので使いません');
+            return null;
+          }
+          return turnIndex(d.turns);
+        })
+        .catch((err) => {
+          console.warn('右左折禁止の表を読めません', err);
+          if (window.__nv) window.__nv.turns = null;
+          return null;
+        });
+    }
+    return turnsRef.current;
+  };
+
   // 走り始めたら、道路網・線の形・規制の区間を裏で読み、今の区間を見分ける索引を作る（読めなければ線の判定のまま）
   useEffect(() => {
     if (!started || matcherStarted.current) return;
@@ -439,8 +640,36 @@ export function App() {
     originFixed.current = !!fix;
     // 現在地を取り始める（取れたら出発地を差し替えて探し直す）。模擬走行は「始める」まで位置が無い
     if (!fix && !SIM) gps.start();
+    if (started) announceGuide.current = true;
     setDest(d);
     setSearching(false);
+    setPoiPick(null);
+  };
+
+  // 案内を終える（走行は続け、警告は出し続ける）。1 回目はボタンが「もう一度押すと終了」に変わるだけ
+  const cancelTimer = useRef(0);
+  const cancelGuide = () => {
+    window.clearTimeout(cancelTimer.current);
+    if (!cancelArm) {
+      setCancelArm(true);
+      cancelTimer.current = window.setTimeout(() => setCancelArm(false), 4000);
+      return;
+    }
+    setCancelArm(false);
+    setDest(null);
+    setRerouting(false);
+    onRerouted.current = null;
+    say('案内を終了しました', true);
+  };
+
+  useEffect(() => {
+    if (picking) void storageEstimate().then(setEstimate);
+  }, [picking]);
+
+  const togglePois = (on: boolean) => {
+    setShowPois(on);
+    localStorage.setItem(POI_KEY, on ? '1' : '0');
+    if (mapRef.current) setPoiVisible(mapRef.current, on);
   };
 
   // 仮の出発地（地図の中心）で探した後に現在地が取れたら、出発地を差し替える
@@ -484,7 +713,11 @@ export function App() {
     void (async () => {
       try {
         const svc = await getRouter();
-        const [ts, segs] = await Promise.all([cls === 'moped' ? getTwoStep(svc) : null, getSegments(svc)]);
+        const [ts, segs, turns] = await Promise.all([
+          cls === 'moped' ? getTwoStep(svc) : null,
+          getSegments(svc),
+          getTurns(svc),
+        ]);
         if (cancelled) return;
         // 規制は探すときの時刻と区分で効くものだけ（7〜9 時の一方通行など）
         const blocked = segs ? blockedEdges(svc.graph, segs, CLASS_RULES[cls].mask, new Date()) : null;
@@ -492,19 +725,33 @@ export function App() {
         // 走行中は今の位置から（区分・設定を走行中に変えたとき・経路から外れたとき）
         const now = fixRef.current;
         const from = started && now ? { lon: now.lon, lat: now.lat } : (origin.current ?? { lon: START[0], lat: START[1] });
-        const p = svc.plan(from, dest, { ...opt, twostep: ts?.sure, blocked: blocked?.blocked }, started && now ? now.heading : null);
+        const fullOpt = { ...opt, twostep: ts?.sure, blocked: blocked?.blocked, turns: turns ?? undefined };
+        const p = svc.plan(from, dest, fullOpt, started && now ? now.heading : null);
         if (cancelled) return;
         planRestricted.current = !!blocked;
         setPlan(p);
+        setAlts(p ? [p] : []);
         setRouteMsg(p ? null : 'この区分で通れる経路が見つかりません');
         setRerouting(false);
         const after = onRerouted.current;
         onRerouted.current = null;
         if (p && after) after(p);
+        if (p && !started) {
+          // 別の経路は、最初の経路を画面に出してから探す
+          await new Promise((r) => window.setTimeout(r, 30));
+          if (cancelled) return;
+          const more = svc.alternatives(p, fullOpt, 2);
+          if (cancelled) return;
+          setAlts([p, ...more]);
+          if (window.__nv) window.__nv.alts = [p, ...more];
+        }
         if (p && !svc.hasShape) {
-          // 線の形を読んだら描き直す
+          // 線の形を読んだら描き直す（選んだ経路も、選べる経路も）
           void svc.loadShape().then(() => {
-            if (!cancelled) setPlan({ ...p, ...svc.geometry(p.result, p.from, p.to), detailed: true });
+            if (cancelled) return;
+            const detail = (q: Plan): Plan => ({ ...q, ...svc.geometry(q.result, q.from, q.to), detailed: true });
+            setAlts((prev) => prev.map(detail));
+            setPlan((prev) => (prev ? detail(prev) : prev));
           }, () => {});
         }
       } catch (err) {
@@ -531,6 +778,10 @@ export function App() {
     }
     const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined);
     const g = new Guide(plan, items);
+    if (!guideRef.current && announceGuide.current && dest) {
+      announceGuide.current = false;
+      say(`${dest.label}まで案内します。およそ${formatDuration(plan.seconds)}です`, true);
+    }
     if (guideRef.current) g.inherit(guideRef.current);
     guideRef.current = g;
     if (window.__nv) window.__nv.maneuvers = items;
@@ -587,8 +838,8 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 最初に 1 回だけ
   }, [ready]);
 
-  // 経路の線を描き、出発前は全体が見えるように寄せる
-  const fitted = useRef<Dest | null>(null);
+  // 経路の線を描き、出発前は全体が見えるように寄せる。選べる経路は灰色で、それぞれの所要時間を字で出す
+  const fitted = useRef<string | null>(null);
   useEffect(() => {
     if (window.__nv) window.__nv.plan = plan;
     const map = mapRef.current;
@@ -599,14 +850,38 @@ export function App() {
         ? { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: plan.coords } }
         : EMPTY_FC,
     );
-    if (plan && !started && fitted.current !== dest) {
-      fitted.current = dest;
+    const choosing = !started && !!plan && alts.length > 1;
+    const altSrc = map.getSource('route-alt') as import('maplibre-gl').GeoJSONSource | undefined;
+    altSrc?.setData({
+      type: 'FeatureCollection',
+      features: choosing
+        ? alts
+            .map((a, i) => ({ a, i }))
+            .filter(({ a }) => a.result !== plan!.result)
+            .map(({ a, i }) => ({ type: 'Feature' as const, properties: { i }, geometry: { type: 'LineString' as const, coordinates: a.coords } }))
+        : [],
+    });
+    const labelSrc = map.getSource('route-alt-label') as import('maplibre-gl').GeoJSONSource | undefined;
+    const spots = choosing ? labelSpots(alts.map((a) => a.coords)) : [];
+    labelSrc?.setData({
+      type: 'FeatureCollection',
+      features: spots.map((c, i) => ({
+        type: 'Feature' as const,
+        properties: { label: formatDuration(alts[i].seconds), sel: alts[i].result === plan!.result },
+        geometry: { type: 'Point' as const, coordinates: c },
+      })),
+    });
+    const key = `${dest?.lon},${dest?.lat}/${alts.length}`;
+    if (plan && !started && fitted.current !== key) {
+      fitted.current = key;
       let [w, s, e, n] = [Infinity, Infinity, -Infinity, -Infinity];
-      for (const [x, y] of plan.coords) {
-        w = Math.min(w, x);
-        e = Math.max(e, x);
-        s = Math.min(s, y);
-        n = Math.max(n, y);
+      for (const q of alts.length ? alts : [plan]) {
+        for (const [x, y] of q.coords) {
+          w = Math.min(w, x);
+          e = Math.max(e, x);
+          s = Math.min(s, y);
+          n = Math.max(n, y);
+        }
       }
       setFollow(false);
       // 開始の帯に隠れない所に収める（縦向きは帯が下、横向きは帯が左）
@@ -622,7 +897,11 @@ export function App() {
       if (pad.top + pad.bottom > mr.height * 0.8) pad.bottom = Math.max(10, mr.height * 0.8 - pad.top);
       map.fitBounds([[w, s], [e, n]], { padding: pad, duration: 600 });
     }
-  }, [plan, ready, started, dest]);
+  }, [plan, alts, ready, started, dest]);
+
+  pickAlt.current = (i: number) => {
+    if (!started && alts[i]) setPlan(alts[i]);
+  };
 
   const changePrefs = (p: RoutePrefs) => {
     setPrefs(p);
@@ -677,6 +956,52 @@ export function App() {
     }
   };
 
+  // 地図データを全部保存する（target は保存する版）。使っている版と違う版を保存したら開き直して切り替える
+  const saveCtl = useRef<AbortController | null>(null);
+  const startSave = async (target: DataCurrent) => {
+    if (saving) return;
+    setSaveMsg(null);
+    const ctl = new AbortController();
+    saveCtl.current = ctl;
+    try {
+      const s2 = await saveAll(APP_BASE, target, setSaving, ctl.signal);
+      setSaved(s2);
+      setLatest(target);
+      if (s2.version !== data.version) {
+        setSaveMsg('保存しました。新しいデータで開き直します…');
+        window.setTimeout(() => location.reload(), 1500);
+      } else {
+        setSaveMsg('保存しました。電波が無い所でも地図・経路・警告が使えます');
+        void pruneDataCaches([data.version]);
+      }
+    } catch (e) {
+      setSaveMsg(`保存できませんでした（${e instanceof Error ? e.message : String(e)}）。電波の良い所でもう一度押すと、続きから保存します`);
+    } finally {
+      setSaving(null);
+      saveCtl.current = null;
+      void storageEstimate().then(setEstimate);
+    }
+  };
+  const removeSaved = async () => {
+    await deleteSaved();
+    setSaved(null);
+    setSaveMsg('保存したデータを消しました');
+    void storageEstimate().then(setEstimate);
+  };
+  const checkUpdate = async () => {
+    setCheckMsg('確かめています…');
+    const [r, c] = await Promise.all([updater ? updater.check() : Promise.resolve('error' as const), checkLatest(APP_BASE)]);
+    if (c) setLatest(c);
+    const dataNew = c && c.version !== (saved?.version ?? data.version);
+    setCheckMsg(
+      r === 'found'
+        ? '新しい版を準備しています。用意できたら「更新する」が出ます'
+        : r === 'latest'
+          ? `アプリは最新の版です${dataNew ? '。地図データに新しい版があります' : ''}`
+          : '確かめられませんでした。電波のある所でもう一度お試しください',
+    );
+  };
+
   const pickClass = (c: VehicleClass) => {
     setCls(c);
     localStorage.setItem(CLASS_KEY, c);
@@ -701,8 +1026,44 @@ export function App() {
     <div className="app">
       <div ref={box} className="map" />
 
-      <div className="status" aria-live="polite" hidden={!started && !loadError && !alertError}>
-        <div className="speed-row">
+      {!started && updater?.available && !updater.dismissed && (
+        <div className="notice" role="status">
+          <span className="notice-text">{updater.error || '新しい版があります'}</span>
+          <button type="button" className="notice-btn primary" disabled={updater.applying} onClick={() => void updater?.apply()}>
+            {updater.applying ? '更新中…' : '更新する'}
+          </button>
+          <button type="button" className="notice-btn" onClick={() => updater?.dismiss()}>
+            あとで
+          </button>
+        </div>
+      )}
+      {!started && dataChanged && !(updater?.available && !updater.dismissed) && (
+        <div className="notice" role="status">
+          <span className="notice-text">地図データが新しくなりました</span>
+          <button type="button" className="notice-btn primary" onClick={() => location.reload()}>
+            開き直す
+          </button>
+        </div>
+      )}
+      {!started &&
+        !(updater?.available && !updater.dismissed) &&
+        saved &&
+        latest &&
+        latest.version !== saved.version &&
+        !dataNoticeOff && (
+          <div className="notice" role="status">
+            <span className="notice-text">地図データの新しい版（{latest.label || latest.version}）があります</span>
+            <button type="button" className="notice-btn primary" onClick={() => setPicking(true)}>
+              設定で保存
+            </button>
+            <button type="button" className="notice-btn" onClick={() => setDataNoticeOff(true)}>
+              あとで
+            </button>
+          </div>
+        )}
+
+      <div className="status" aria-live="polite" hidden={!started && !loadError && !alertError && gps.state.kind !== 'denied'}>
+        <div className="speed-row" hidden={!started}>
           <div className={`speed${over ? ' over' : ''}`} aria-label="速さ">
             <span className="num">{speed === null || speed === undefined ? '--' : Math.round(speed)}</span>
             <span className="unit">km/h</span>
@@ -743,7 +1104,22 @@ export function App() {
         </div>
       )}
 
-      {started && dest && guideState && <GuidePanel state={guideState} rerouting={rerouting} />}
+      {started && dest && guideState && (
+        <GuidePanel state={guideState} rerouting={rerouting} cancelArmed={cancelArm} onCancel={cancelGuide} />
+      )}
+
+      {started && !dest && !searching && (
+        <button
+          type="button"
+          className="btn ride-dest"
+          onClick={() => {
+            getRouter().catch(() => {});
+            setSearching(true);
+          }}
+        >
+          目的地を探す
+        </button>
+      )}
 
       <div className="controls">
         <button type="button" className="btn" aria-label="拡大" onClick={() => zoomBy(1)}>
@@ -768,7 +1144,7 @@ export function App() {
             '北が上'
           )}
         </button>
-        {started && !follow && (
+        {!follow && fix && (
           <button type="button" className="btn accent small-text" onClick={() => setFollow(true)}>
             現在地へ
           </button>
@@ -807,6 +1183,23 @@ export function App() {
               設定
             </button>
           </div>
+          {plan && alts.length > 1 && (
+            <div className="alt-list" role="radiogroup" aria-label="経路の選択">
+              {alts.map((a, i) => {
+                const on = a.result === plan.result;
+                const diff = Math.round((a.seconds - alts[0].seconds) / 60);
+                return (
+                  <button key={i} type="button" role="radio" aria-checked={on} className={`alt-btn${on ? ' on' : ''}`} onClick={() => pickAlt.current(i)}>
+                    <span className="alt-time">{formatDuration(a.seconds)}</span>
+                    <span className="alt-sub">
+                      {formatDistance(a.meters)}
+                      {i === 0 ? '・おすすめ' : diff > 0 ? `・+${diff}分` : ''}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <button type="button" className="btn big accent" onClick={() => void begin()} disabled={!ready || (SIM === '3' && !plan)}>
             {!ready ? '地図を読み込み中…' : SIM === '3' && !plan ? '経路を探しています…' : SIM ? '模擬走行を始める' : '走り始める'}
           </button>
@@ -815,7 +1208,7 @@ export function App() {
 
       {searching && (
         <SearchSheet
-          base={APP_BASE}
+          base={data.root}
           near={fix ? { lon: fix.lon, lat: fix.lat } : mapRef.current ? { lon: mapRef.current.getCenter().lng, lat: mapRef.current.getCenter().lat } : null}
           onPick={chooseDest}
           onClear={
@@ -836,9 +1229,93 @@ export function App() {
           <ClassPicker value={cls} onPick={pickClass} />
           <p className="sheet-title">経路</p>
           <PrefsPicker prefs={prefs} cls={cls} onChange={changePrefs} />
+          <p className="sheet-title">地図データ（電波が無くても使う）</p>
+          <div className="about">
+            {saved ? (
+              <div>
+                保存済み：{saved.label || saved.version}（{mb(saved.bytes)}）
+              </div>
+            ) : (
+              <div>保存していません（見た所だけ一時的に保存されます）</div>
+            )}
+            {data.label && <div>使っている版：{data.label}</div>}
+            {estimate && <div>端末の保存量：{mb(estimate.usage)} 使用中</div>}
+            {!saved && !latest && !saving && <div>電波のある所で保存できます</div>}
+          </div>
+          {saving ? (
+            <div className="save-progress" role="progressbar" aria-valuenow={pct(saving)}>
+              <div className="bar" style={{ width: pct(saving) + '%' }} />
+              <span>
+                保存中 {pct(saving)}%（{mb(saving.done)} / {mb(saving.total)}）
+              </span>
+            </div>
+          ) : (
+            latest &&
+            latest.version !== saved?.version && (
+              <button type="button" className="btn toggle" onClick={() => void startSave(latest)}>
+                {saved ? '新しい版を保存する' : 'この地域のデータを保存する'}（約 {mb(latest.bytes)}）
+              </button>
+            )
+          )}
+          {saving && (
+            <button type="button" className="btn toggle" onClick={() => saveCtl.current?.abort()}>
+              保存を止める
+            </button>
+          )}
+          {saved && !saving && (
+            <button type="button" className="btn toggle" onClick={() => void removeSaved()}>
+              保存したデータを消す
+            </button>
+          )}
+          {saveMsg && <p className="about">{saveMsg}</p>}
+          <p className="sheet-title">地図</p>
+          <button
+            type="button"
+            className={`btn toggle${showPois ? ' on' : ''}`}
+            aria-pressed={showPois}
+            onClick={() => togglePois(!showPois)}
+          >
+            コンビニ・ガソリンスタンド：{showPois ? '表示する' : '表示しない'}
+          </button>
+          <p className="sheet-title">アプリ</p>
+          <div className="about">
+            Go2（ゴーツー）　版 {ver ? ver.built + '（' + ver.app + '）' : '開発用'}
+          </div>
+          {updater?.available ? (
+            <button type="button" className="btn toggle on" disabled={updater.applying} onClick={() => void updater?.apply()}>
+              {updater.applying ? '更新中…' : '新しい版に更新する'}
+            </button>
+          ) : (
+            <button type="button" className="btn toggle" onClick={() => void checkUpdate()}>
+              更新を確かめる
+            </button>
+          )}
+          {(updater?.error || checkMsg) && <p className="about">{updater?.error || checkMsg}</p>}
           <button type="button" className="btn big" onClick={() => setPicking(false)}>
             閉じる
           </button>
+        </div>
+      )}
+
+      {poiPick && (
+        <div className="sheet poi-sheet" role="dialog" aria-label="地図の印">
+          <p className="sheet-title">{poiPick.name || (poiPick.k === 1 ? 'ガソリンスタンド' : 'コンビニ')}</p>
+          <p className="poi-kind">{poiPick.k === 1 ? 'ガソリンスタンド' : 'コンビニ'}</p>
+          <div className="row">
+            <button
+              type="button"
+              className="btn accent"
+              onClick={() => {
+                getRouter().catch(() => {});
+                chooseDest({ lon: poiPick.lon, lat: poiPick.lat, label: poiPick.name || (poiPick.k === 1 ? 'ガソリンスタンド' : 'コンビニ') });
+              }}
+            >
+              ここへ行く
+            </button>
+            <button type="button" className="btn" onClick={() => setPoiPick(null)}>
+              閉じる
+            </button>
+          </div>
         </div>
       )}
 

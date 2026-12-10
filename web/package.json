@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/stamp.mjs",
     "check": "tsc --noEmit",
     "test": "node --test --experimental-strip-types 'test/*.test.ts'"
   },

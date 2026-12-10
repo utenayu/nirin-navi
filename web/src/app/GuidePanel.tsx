@@ -42,12 +42,36 @@ export function TurnArrow({ kind }: { kind: TurnKind }) {
   );
 }
 
+/** 案内を終えるボタン。押し間違えないよう、1 回目は「もう一度押すと終了」に変わるだけ。 */
+function CancelButton({ armed, onCancel }: { armed: boolean; onCancel: () => void }) {
+  return (
+    <button type="button" className={`guide-cancel${armed ? ' armed' : ''}`} onClick={onCancel}>
+      {armed ? (
+        <>
+          もう一度
+          <br />
+          押すと終了
+        </>
+      ) : (
+        <>
+          案内
+          <br />
+          終了
+        </>
+      )}
+    </button>
+  );
+}
+
 /** 案内の札。曲がる地点が遠い（2 km より先）ときは「道なり」と出す。 */
-export function GuidePanel({ state, rerouting }: { state: GuideState; rerouting: boolean }) {
+export function GuidePanel({
+  state, rerouting, cancelArmed, onCancel,
+}: { state: GuideState; rerouting: boolean; cancelArmed: boolean; onCancel: () => void }) {
   if (rerouting || state.offRoute) {
     return (
       <div className="guide guide-off" role="status">
         <div className="guide-main">経路を探し直しています…</div>
+        <CancelButton armed={cancelArmed} onCancel={onCancel} />
       </div>
     );
   }
@@ -75,6 +99,7 @@ export function GuidePanel({ state, rerouting }: { state: GuideState; rerouting:
           残り {formatDistance(state.remaining)}・約 {formatDuration(state.remainingSec)}
         </div>
       </div>
+      <CancelButton armed={cancelArmed} onCancel={onCancel} />
     </div>
   );
 }

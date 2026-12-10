@@ -24,6 +24,12 @@ export interface Plan {
 
 /** 道までの距離がこれより遠い節点は使わない（m）。 */
 const SNAP_MAX = 500;
+/** 別の経路: 出した経路の区間の重みをこの倍率で重ねて探し直す */
+export const ALT_PENALTY = 1.4;
+/** 別の経路: いちばん速い経路よりこれ（倍）と 2 分を超えて遅いものは出さない */
+export const ALT_MAX_RATIO = 1.4;
+/** 別の経路: 出した経路と重なる長さがこの割合を超えるものは出さない */
+export const ALT_MAX_SHARE = 0.7;
 
 export class RouteService {
   readonly graph: Graph;
@@ -31,6 +37,7 @@ export class RouteService {
   private readonly base: string;
   private readonly router: Router;
   private shapePromise: Promise<boolean> | null = null;
+  private nSeg = 0;
 
   constructor(graph: Graph, index: GraphIndex, base: string) {
     this.graph = graph;
@@ -146,6 +153,48 @@ export class RouteService {
     return null;
   }
 
+  /**
+   * 別の経路を want 本まで探す（base と同じ出発・到着の節点から）。出した経路の区間を重く見て探し直し、
+   * 遅すぎるもの・出した経路と重なりすぎるものは捨てる。速い順に返す。
+   */
+  alternatives(base: Plan, opt: RouteOptions, want = 2): Plan[] {
+    const r0 = base.result;
+    if (!r0.found || r0.nodes.length < 2) return [];
+    const g = this.graph;
+    const s = r0.nodes[0];
+    const t = r0.nodes[r0.nodes.length - 1];
+    const walk = base.meters - r0.meters;
+    if (!this.nSeg) {
+      let m = 0;
+      for (let e = 0; e < g.edgeSeg.length; e++) if (g.edgeSeg[e] > m) m = g.edgeSeg[e];
+      this.nSeg = m + 1;
+    }
+    const pen = new Float32Array(this.nSeg).fill(1);
+    const mark = (r: RouteResult) => {
+      for (const e of r.edges) pen[g.edgeSeg[e]] *= ALT_PENALTY;
+    };
+    const chosen: RouteResult[] = [r0];
+    const out: Plan[] = [];
+    mark(r0);
+    for (let i = 0; i < want + 3 && out.length < want; i++) {
+      const r = this.router.route(s, t, { ...opt, segPenalty: pen });
+      if (!r.found) break;
+      mark(r);
+      if (r.seconds > r0.seconds * ALT_MAX_RATIO + 120) break; // 重みを重ねるほど遅い道になる
+      if (chosen.some((c) => sharedShare(g, c, r) > ALT_MAX_SHARE)) continue;
+      chosen.push(r);
+      out.push({
+        result: r, from: base.from, to: base.to,
+        ...this.geometry(r, base.from, base.to),
+        detailed: this.hasShape,
+        heading: null,
+        meters: r.meters + walk,
+        seconds: r.seconds + walk / (20 / 3.6),
+      });
+    }
+    return out.sort((a, b) => a.seconds - b.seconds);
+  }
+
   /** 経路の線（出発地・目的地つき）と、節点が線の何番目か。形があれば形、無ければ節点を結ぶ。 */
   geometry(r: RouteResult, from: LonLat, to: LonLat): { coords: [number, number][]; nodeAt: number[] } {
     const g = this.graph;
@@ -178,4 +227,17 @@ export class RouteService {
     push(to.lon, to.lat);
     return { coords, nodeAt };
   }
+}
+
+/** 経路 b の長さのうち、経路 a と同じ区間を通る割合。 */
+export function sharedShare(g: Graph, a: RouteResult, b: RouteResult): number {
+  const segs = new Set<number>();
+  for (const e of a.edges) segs.add(g.edgeSeg[e]);
+  let shared = 0;
+  let all = 0;
+  for (const e of b.edges) {
+    all += g.edgeLenDm[e];
+    if (segs.has(g.edgeSeg[e])) shared += g.edgeLenDm[e];
+  }
+  return all > 0 ? shared / all : 1;
 }

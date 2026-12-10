@@ -1,8 +1,15 @@
 name: 地図と道路網を作る
 
 on:
+  # 毎月 3 日 3:00（日本時間）。JARTIC は毎月 1 日に新しい月の分を出す。作ったデータを確かめてから公開先を更新する
+  schedule:
+    - cron: '0 18 2 * *'
   workflow_dispatch:
     inputs:
+      deploy:
+        description: 作ったデータで公開先を更新する（Cloudflare の API トークンを secret に入れてあるとき）
+        type: boolean
+        default: false
       bbox:
         description: 範囲（西,南,東,北）。既定は愛知県をおおう四角
         default: '136.67,34.57,137.84,35.43'
@@ -35,13 +42,15 @@ defaults:
 env:
   # Protomaps basemaps の版を固定する（2026-09-11 の main。Planetiler 0.10.2）
   BASEMAPS_SHA: 42ffaaa4a85a41bfcb23e43cc0f5b492a5eca123
-  BBOX: ${{ inputs.bbox }}
-  REGION: ${{ inputs.region }}
-  MAXZOOM: ${{ inputs.maxzoom }}
-  LIMIT_MIB: ${{ inputs.limit_mib }}
-  JARTIC_PREF: ${{ inputs.jartic_pref }}
-  ADDRESS_PREF: ${{ inputs.address_pref }}
-  ISJ_VERSIONS: ${{ inputs.isj_versions }}
+  # 毎月の実行（schedule）には inputs が無いので、既定の値を同じく書く
+  BBOX: ${{ inputs.bbox || '136.67,34.57,137.84,35.43' }}
+  REGION: ${{ inputs.region || 'asia/japan/chubu' }}
+  MAXZOOM: ${{ inputs.maxzoom || '14' }}
+  LIMIT_MIB: ${{ inputs.limit_mib || '8' }}
+  JARTIC_PREF: ${{ inputs.jartic_pref || 'aichi' }}
+  ADDRESS_PREF: ${{ inputs.address_pref || '23' }}
+  ISJ_VERSIONS: ${{ inputs.isj_versions || '24.0a,19.0b' }}
+  SITE: https://nirin-navi.instant-talk.workers.dev/
 
 jobs:
   build:
@@ -180,3 +189,53 @@ jobs:
             out/names
             out/pois
           retention-days: 30
+
+  # 作ったデータを確かめ、アプリを組み立てて公開先（Cloudflare Workers の静的資料）を更新する
+  deploy:
+    needs: build
+    if: ${{ github.event_name == 'schedule' || inputs.deploy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: data-${{ github.run_number }}
+          path: web/public/data
+
+      - name: データを確かめる（指紋・件数・前の版より大きく減っていないか）
+        run: |
+          ls web/public/data
+          curl -fsS -o prev_current.json "${SITE}data/current.json" || echo '前の版の一覧は無し'
+          python3 pipeline/check_release.py web/public/data --prev prev_current.json
+
+      - name: アプリの試験・型の確認・組み立て
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: 前の月の版も公開先に残す
+        working-directory: web
+        run: node scripts/keep_previous.mjs "$SITE" dist
+
+      - name: 公開する
+        working-directory: web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::CLOUDFLARE_API_TOKEN が secret に無いので公開しません（データとアプリの組み立てまで）"
+            exit 0
+          fi
+          npx --yes wrangler@4.171.0 deploy
+          curl -fsS "${SITE}data/current.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print('公開先の版', d['version'], d['label'])"
