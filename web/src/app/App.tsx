@@ -9,9 +9,12 @@ import { AlertStore } from '../alerts/store.ts';
 import { evaluate, type Evaluation } from '../alerts/engine.ts';
 import { Announcer } from '../alerts/announcer.ts';
 import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
-import { simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
+import { simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, type VehicleClass } from '../route/astar.ts';
+import { Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
+import { blockedEdges, type SegmentsJson } from '../route/restrict.ts';
 import { RouteService, type LonLat, type Plan } from '../route/service.ts';
+import { GuidePanel } from './GuidePanel.tsx';
 import {
   formatDistance, formatDuration, loadPrefs, PrefsPicker, savePrefs, SearchSheet,
   type Dest, type RoutePrefs,
@@ -30,8 +33,15 @@ const EMPTY_FC = { type: 'FeatureCollection' as const, features: [] };
 const LONG_PRESS_MS = 600;
 const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
 const FOLLOW_ZOOM = 16;
-// 模擬走行（室内での確かめ用）: ?sim=1 は一時停止へ近づく、?sim=2 は制限速度の区間を制限より速く走る
-const SIM = new URLSearchParams(location.search).get('sim');
+// 模擬走行（室内での確かめ用）: ?sim=1 は一時停止へ近づく、?sim=2 は制限速度の区間を制限より速く走る、
+// ?sim=3 は経路に沿って走る（目的地が無ければ名古屋城）。&off=1 で最初の右左折を曲がらずに直進して探し直しを確かめる。
+// &x=2 で 2 倍の速さで進める（1 秒ごとの位置を 0.5 秒ごとに出す）
+const PARAMS = new URLSearchParams(location.search);
+const SIM = PARAMS.get('sim');
+const SIM_OFF = PARAMS.get('off') === '1';
+const SIM_X = Math.min(8, Math.max(0.5, Number(PARAMS.get('x')) || 1));
+const SIM_DEST = { lon: 136.89925, lat: 35.18405, label: '名古屋城' };
+const REROUTE_MS = 8000; // 探し直しの間をこれだけ空ける
 const CLASS_KEY = 'nirin-navi:class';
 const CLASSES: VehicleClass[] = ['moped', 'small', 'moto'];
 
@@ -48,6 +58,11 @@ declare global {
       route?: RouteService;
       plan?: Plan | null;
       dest?: Dest | null;
+      guide?: GuideState | null;
+      maneuvers?: Maneuver[];
+      twostep?: { sure: number; maybe: number; mismatched: number };
+      restrict?: { edges: number } | null;
+      reroutes?: number;
     };
   }
 }
@@ -139,6 +154,19 @@ export function App() {
   const fixRef = useRef<Fix | undefined>(undefined);
   const destMarker = useRef<Marker | null>(null);
   const longPress = useRef<(ll: LonLat) => void>(() => {});
+  const svcRef = useRef<RouteService | null>(null);
+  const twoStep = useRef<Promise<TwoStepIndex | null> | null>(null);
+  const tsRef = useRef<TwoStepIndex | null>(null);
+  const guideRef = useRef<Guide | null>(null);
+  const [guideState, setGuideState] = useState<GuideState | null>(null);
+  const [rerouting, setRerouting] = useState(false);
+  const [rerouteTick, setRerouteTick] = useState(0);
+  const lastReroute = useRef(0);
+  const onRerouted = useRef<((p: Plan) => void) | null>(null); // 探し直した経路が出たとき（模擬走行の乗り換え）
+  const arriving = useRef(false);
+  const segments = useRef<Promise<SegmentsJson | null> | null>(null);
+  const planRestricted = useRef(false); // 今の経路は JARTIC の一方通行・通行止めを避けて探したか
+  const onRoute = useRef(false); // 案内中で、経路の上を走っているか
   const gps = useGps();
   const wake = useWakeLock();
   const fix = fixOf(gps.state);
@@ -168,6 +196,10 @@ export function App() {
         });
         map = m;
         m.touchZoomRotate.disableRotation();
+        // 絵の一覧に無い記号（townhall など）は透明の 1 点で置き換える（毎回の警告を出さない）
+        m.setMissingStyleImageResolver((id) => {
+          if (!m.hasImage(id)) m.addImage(id, { width: 1, height: 1, data: new Uint8Array(4) });
+        });
         m.on('dragstart', () => setFollow(false));
         m.on('zoomend', (ev) => {
           if (ev.originalEvent) zoomTarget.current = m.getZoom();
@@ -272,13 +304,18 @@ export function App() {
     if (!alertStore || !fix || !started) return;
     const { ready: cells, pending } = alertStore.around(fix.lon, fix.lat);
     if (pending) void pending.then(() => setCellTick((t) => t + 1));
-    const ev = evaluate(
+    let ev = evaluate(
       cells,
       alertStore.rules,
       { lon: fix.lon, lat: fix.lat, heading: fix.heading, speedKmh: fix.speedKmh },
       CLASS_RULES[cls].mask,
       new Date(),
     );
+    // 案内中に経路の上を走っているときは、逆走・進入禁止を出さない。経路は同じ規制を避けて探しているので、
+    // 出るのは中央分離帯の向こうの車線など、隣の道の線を拾った誤り（2026-12-10 の模擬走行で確認）
+    if (onRoute.current && planRestricted.current) {
+      ev = { ...ev, alerts: ev.alerts.filter((a) => a.kind !== 'wrongway' && a.kind !== 'noentry') };
+    }
     setEvaluation(ev);
     const speeches = announcer.current.update(ev, fix.speedKmh, Date.now());
     for (const s of speeches) say(s.text, s.urgent);
@@ -291,12 +328,54 @@ export function App() {
       routeSvc.current = RouteService.open(GRAPH_BASE);
       routeSvc.current.then(
         (r) => {
+          svcRef.current = r;
           if (window.__nv) window.__nv.route = r;
         },
         () => (routeSvc.current = null),
       );
     }
     return routeSvc.current;
+  };
+
+  // 二段階右折の交差点の表（原付一種の経路と案内で使う）。読めなければ無しで進める
+  const getTwoStep = (svc: RouteService): Promise<TwoStepIndex | null> => {
+    if (!twoStep.current) {
+      twoStep.current = fetch(new URL('twostep.json', ALERTS_BASE))
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`twostep.json を取り寄せられません（${r.status}）`))))
+        .then((d: { nodes: [number, number, number, number[], number[]][] }) => {
+          const { index, mismatched } = twoStepIndex(svc.graph, d.nodes);
+          tsRef.current = index;
+          if (window.__nv) window.__nv.twostep = { sure: index.sure.size, maybe: index.maybe.size, mismatched };
+          return index;
+        })
+        .catch((err) => {
+          console.warn('二段階右折の表を読めません', err);
+          twoStep.current = null;
+          return null;
+        });
+    }
+    return twoStep.current;
+  };
+
+  // JARTIC の一方通行・通行止めの区間（経路探索で避ける）。道路網と作った版が違えば区間の番号が合わないので使わない
+  const getSegments = (svc: RouteService): Promise<SegmentsJson | null> => {
+    if (!segments.current) {
+      segments.current = fetch(new URL('segments.json', ALERTS_BASE))
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`segments.json を取り寄せられません（${r.status}）`))))
+        .then((d: SegmentsJson) => {
+          if (d.source?.graph_core_sha256 !== svc.index.files.core.sha256_gz) {
+            console.warn('交通規制の区間が道路網と別の版なので、経路探索では使いません');
+            return null;
+          }
+          return d;
+        })
+        .catch((err) => {
+          console.warn('交通規制の区間を読めません', err);
+          segments.current = null;
+          return null;
+        });
+    }
+    return segments.current;
   };
 
   const chooseDest = (d: Dest) => {
@@ -350,29 +429,106 @@ export function App() {
     void (async () => {
       try {
         const svc = await getRouter();
+        const [ts, segs] = await Promise.all([cls === 'moped' ? getTwoStep(svc) : null, getSegments(svc)]);
         if (cancelled) return;
-        // 走行中は今の位置から（区分・設定を走行中に変えたとき）
+        // 規制は探すときの時刻と区分で効くものだけ（7〜9 時の一方通行など）
+        const blocked = segs ? blockedEdges(svc.graph, segs, CLASS_RULES[cls].mask, new Date()) : null;
+        if (window.__nv) window.__nv.restrict = blocked ? { edges: blocked.edges } : null;
+        // 走行中は今の位置から（区分・設定を走行中に変えたとき・経路から外れたとき）
         const now = fixRef.current;
         const from = started && now ? { lon: now.lon, lat: now.lat } : (origin.current ?? { lon: START[0], lat: START[1] });
-        const p = svc.plan(from, dest, opt);
+        const p = svc.plan(from, dest, { ...opt, twostep: ts?.sure, blocked: blocked?.blocked }, started && now ? now.heading : null);
         if (cancelled) return;
+        planRestricted.current = !!blocked;
         setPlan(p);
         setRouteMsg(p ? null : 'この区分で通れる経路が見つかりません');
+        setRerouting(false);
+        const after = onRerouted.current;
+        onRerouted.current = null;
+        if (p && after) after(p);
         if (p && !svc.hasShape) {
           // 線の形を読んだら描き直す
           void svc.loadShape().then(() => {
-            if (!cancelled) setPlan({ ...p, coords: [[p.from.lon, p.from.lat], ...svc.lineOf(p.result), [p.to.lon, p.to.lat]], detailed: true });
+            if (!cancelled) setPlan({ ...p, ...svc.geometry(p.result, p.from, p.to), detailed: true });
           }, () => {});
         }
       } catch (err) {
-        if (!cancelled) setRouteMsg(err instanceof Error ? err.message : String(err));
+        if (!cancelled) {
+          setRouteMsg(err instanceof Error ? err.message : String(err));
+          setRerouting(false);
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- started は探し直しのきっかけにしない
-  }, [dest, cls, prefs, ready, originTick]);
+  }, [dest, cls, prefs, ready, originTick, rerouteTick]);
+
+  // 走行中の案内を作る（経路・区分が変わったとき）。前の案内で話した段は引き継ぐ
+  useEffect(() => {
+    const svc = svcRef.current;
+    if (!plan || !started || !svc) {
+      guideRef.current = null;
+      onRoute.current = false;
+      setGuideState(null);
+      return;
+    }
+    const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined);
+    const g = new Guide(plan, items);
+    if (guideRef.current) g.inherit(guideRef.current);
+    guideRef.current = g;
+    if (window.__nv) window.__nv.maneuvers = items;
+  }, [plan, started, cls]);
+
+  // 位置が変わるたびに案内を進める。外れたら探し直し、着いたら目的地を消す
+  useEffect(() => {
+    const g = guideRef.current;
+    if (!g || !fix || !started) return;
+    const { state, speeches } = g.update(fix.lon, fix.lat, fix.accuracy, fix.speedKmh);
+    setGuideState(state);
+    onRoute.current = !state.offRoute && state.lateral <= Math.max(20, fix.accuracy);
+    if (window.__nv) window.__nv.guide = state;
+    if (state.offRoute) {
+      const now = Date.now();
+      if (now - lastReroute.current < REROUTE_MS) return;
+      lastReroute.current = now;
+      say('経路から外れました。探し直します', true);
+      setRerouting(true);
+      if (window.__nv) window.__nv.reroutes = (window.__nv.reroutes ?? 0) + 1;
+      if (SIM === '3') onRerouted.current = (p) => startRouteSim(p, false);
+      setRerouteTick((t) => t + 1);
+      return;
+    }
+    for (const s of speeches) say(s.text, s.urgent);
+    if (state.arrived && !arriving.current) {
+      arriving.current = true;
+      window.setTimeout(() => {
+        arriving.current = false;
+        setDest(null);
+      }, 4000);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 位置と経路が変わったときだけ進める
+  }, [fix, started, plan]);
+
+  // ?sim=3: 経路に沿って走る。deviate なら最初の右左折（300 m より先）を曲がらずに直進する
+  const startRouteSim = (p: Plan, deviate: boolean) => {
+    const svc = svcRef.current;
+    let at: number | undefined;
+    if (deviate && svc) {
+      at = maneuvers(svc.graph, p, cls).find((m) => (m.kind === 'right' || m.kind === 'left') && m.at > 300)?.at;
+    }
+    gps.startSim(simPathAlongRoute(p.coords, cls === 'moped' ? 30 : 40, at), 1000 / SIM_X, false);
+  };
+
+  // ?sim=3 で目的地が無ければ名古屋城にする
+  const simDestSet = useRef(false);
+  useEffect(() => {
+    if (SIM !== '3' || !ready || simDestSet.current) return;
+    simDestSet.current = true;
+    if (!dest) chooseDest(SIM_DEST);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 最初に 1 回だけ
+  }, [ready]);
 
   // 経路の線を描き、出発前は全体が見えるように寄せる
   const fitted = useRef<Dest | null>(null);
@@ -430,7 +586,21 @@ export function App() {
       zoomTarget.current = FOLLOW_ZOOM;
       map.easeTo({ zoom: FOLLOW_ZOOM, duration: 500 });
     }
-    if (SIM && alertStore) {
+    if (SIM === '3' && plan) {
+      // 線の形を読んでから走る（交差点を直線で結んだ線のままだと、曲がった道で外れたと見てしまう）
+      const svc = svcRef.current;
+      let p = plan;
+      if (svc && !plan.detailed) {
+        try {
+          await svc.loadShape();
+          p = { ...plan, ...svc.geometry(plan.result, plan.from, plan.to), detailed: true };
+          setPlan(p);
+        } catch {
+          // 形が読めなければ直線の線のまま走る
+        }
+      }
+      startRouteSim(p, SIM_OFF);
+    } else if (SIM && alertStore) {
       // 名古屋駅のまわりの升がそろうのを待ってから道筋を作る
       let a = alertStore.around(START[0], START[1]);
       if (a.pending) {
@@ -489,11 +659,13 @@ export function App() {
             {CLASS_RULES[cls].label}
           </button>
         )}
-        {started && plan && dest && (
+        {started && dest && (
           <div className="pill route-pill">
-            {dest.label}まで {formatDistance(plan.meters)}
+            {dest.label}
+            {plan && !guideState && <> まで {formatDistance(plan.meters)}</>}
           </div>
         )}
+        {started && dest && !plan && routeMsg && <div className="pill warn">{routeMsg}</div>}
         {wakeMsg && <div className="pill warn">{wakeMsg}</div>}
         {loadError && <div className="pill bad">{loadError}</div>}
         {alertError && <div className="pill bad">{alertError}</div>}
@@ -510,6 +682,8 @@ export function App() {
           </div>
         </div>
       )}
+
+      {started && dest && guideState && <GuidePanel state={guideState} rerouting={rerouting} />}
 
       <div className="controls">
         <button type="button" className="btn" aria-label="拡大" onClick={() => zoomBy(1)}>
@@ -546,7 +720,16 @@ export function App() {
           <p className="caution">走行中は画面を操作しないでください。案内は目安です。実際の標識と交通規制に従ってください。</p>
           <ClassPicker value={cls} onPick={pickClass} />
           <div className="dest-row">
-            <button type="button" className="btn dest-btn" onClick={() => setSearching(true)} disabled={!ready}>
+            <button
+              type="button"
+              className="btn dest-btn"
+              onClick={() => {
+                // 道路網（約 16 MB）を探している間に読み始める
+                getRouter().catch(() => {});
+                setSearching(true);
+              }}
+              disabled={!ready}
+            >
               {dest ? (
                 <>
                   <span className="dest-label">{dest.label}</span>
@@ -564,8 +747,8 @@ export function App() {
               設定
             </button>
           </div>
-          <button type="button" className="btn big accent" onClick={() => void begin()} disabled={!ready}>
-            {ready ? (SIM ? '模擬走行を始める' : '走り始める') : '地図を読み込み中…'}
+          <button type="button" className="btn big accent" onClick={() => void begin()} disabled={!ready || (SIM === '3' && !plan)}>
+            {!ready ? '地図を読み込み中…' : SIM === '3' && !plan ? '経路を探しています…' : SIM ? '模擬走行を始める' : '走り始める'}
           </button>
         </div>
       )}

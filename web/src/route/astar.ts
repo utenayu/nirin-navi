@@ -1,5 +1,5 @@
 // 端末の中で動く経路探索（A*）。所要時間（秒）を最小にする。
-// 段階 0 の版: 曲がる向きの規制・二段階右折の重み・時間帯の規制はまだ入れていない。
+// 二段階右折の重み（twostep）と、JARTIC の一方通行・通行止め（blocked）を入れられる。曲がる向きの規制はまだ。
 
 import { F_MOPED, F_MOTO, F_MOTORWAY, F_SMALL, F_TOLL, type Graph } from './graph.ts';
 
@@ -18,6 +18,26 @@ export interface RouteOptions {
   avoidMotorway?: boolean;
   /** 高速道路でない有料道路を使わない */
   avoidToll?: boolean;
+  /** 二段階右折になる交差点（節点 → 確かな入り方の向き）。原付一種のときだけ渡す */
+  twostep?: Map<number, number[]>;
+  /** 二段階右折に足す時間（秒）。信号を 2 回待つ分の目安 */
+  twostepPenalty?: number;
+  /** 通れない辺（1 = 通れない）。JARTIC の一方通行・通行止めのうち、今の時刻と区分に効くもの（restrict.ts） */
+  blocked?: Uint8Array;
+}
+
+/** 節点 a から b への向き（度、北が 0 で右回り）。 */
+function nodeBearing(g: Graph, a: number, b: number): number {
+  const cosLat = Math.cos((g.nodeLat[a] / 1e7) * (Math.PI / 180));
+  const dx = (g.nodeLon[b] - g.nodeLon[a]) * cosLat;
+  const dy = g.nodeLat[b] - g.nodeLat[a];
+  return ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+}
+
+/** 右折（右へ 45〜150°）か。 */
+function isRightTurn(inB: number, outB: number): boolean {
+  const d = ((outB - inB + 540) % 360) - 180;
+  return d >= 45 && d <= 150;
 }
 
 /** 使わない区間か（設定の高速道路・その他の有料道路）。 */
@@ -152,6 +172,9 @@ export class Router {
     const rule = CLASS_RULES[opt.cls];
     const avoid = !!opt.avoidMotorway;
     const avoidToll = !!opt.avoidToll;
+    const ts = opt.twostep && opt.twostep.size ? opt.twostep : undefined;
+    const tsPenalty = opt.twostepPenalty ?? 60;
+    const blocked = opt.blocked;
     const mask = rule.mask;
     const cap = rule.capKmh;
     const vmax = this.vmax(mask, cap, avoid, avoidToll);
@@ -182,13 +205,21 @@ export class Router {
         break;
       }
       const gu = this.gScore[u];
+      // 二段階右折の交差点に、決まった向きから入ったか（入ってきた節点から向きを測る）
+      let tsIn = -1;
+      const tsList = ts && this.parentNode[u] >= 0 ? ts.get(u) : undefined;
+      if (tsList) {
+        const b = nodeBearing(g, this.parentNode[u], u);
+        if (tsList.some((x) => Math.abs((((b - x + 540) % 360) - 180)) <= 40)) tsIn = b;
+      }
       for (let e = csrOffset[u], end = csrOffset[u + 1]; e < end; e++) {
         const f = edgeFlags[e];
-        if (!(f & mask) || avoided(f, avoid, avoidToll)) continue;
+        if (!(f & mask) || avoided(f, avoid, avoidToll) || (blocked && blocked[e])) continue;
         const v = edgeTo[e];
         if (this.closed[v]) continue;
         const speed = Math.min(edgeSpeed[e], cap) / 3.6;
-        const ng = gu + edgeLenDm[e] / 10 / speed;
+        let ng = gu + edgeLenDm[e] / 10 / speed;
+        if (tsIn >= 0 && isRightTurn(tsIn, nodeBearing(g, u, v))) ng += tsPenalty;
         if (ng < this.gScore[v]) {
           if (this.gScore[v] === Infinity) this.touch(v);
           this.gScore[v] = ng;

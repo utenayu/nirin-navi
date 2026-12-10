@@ -709,9 +709,11 @@ def write_outputs(res, g, out_dir, cell, source):
         cells[cell_of(*mid(lon, lat))]['cl'].append([rid, name, flat(lon, lat)])
         counts['通行止めの区間'] += 1
     ts = two_step(res, g)
-    for n, (sure, maybe) in ts.items():
+    ts_nodes = []   # 経路探索の重み用（節点の番号つき。画面は座標でも番号が合うか確かめる）
+    for n, (sure, maybe) in sorted(ts.items()):
         lon, lat = g.proj.lonlat(g.nx[n], g.ny[n])
         cells[cell_of(float(lon), float(lat))]['ts'].append([round(float(lon), 5), round(float(lat), 5), sure, maybe])
+        ts_nodes.append([int(n), round(float(lon), 6), round(float(lat), 6), sure, maybe])
         counts['二段階右折の交差点（確か）' if sure else '二段階右折の交差点（かも）'] += 1
     files = {}
     total = 0
@@ -733,6 +735,9 @@ def write_outputs(res, g, out_dir, cell, source):
            'lanes': [[int(sg), max(v)] for sg, v in sorted(res['lanes_seg'].items())]}
     with open(os.path.join(out_dir, 'segments.json'), 'w', encoding='utf-8') as f:
         json.dump(seg, f, ensure_ascii=False, separators=(',', ':'))
+    # 二段階右折の交差点: [節点の番号, 経度, 緯度, 確かな入り方の向き, かもしれない入り方の向き]
+    with open(os.path.join(out_dir, 'twostep.json'), 'w', encoding='utf-8') as f:
+        json.dump({'source': source, 'nodes': ts_nodes}, f, ensure_ascii=False, separators=(',', ':'))
     return manifest
 
 

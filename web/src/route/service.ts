@@ -14,8 +14,10 @@ export interface Plan {
   result: RouteResult;
   from: LonLat;
   to: LonLat;
-  coords: [number, number][]; // 描く線（経度・緯度）
+  coords: [number, number][]; // 描く線（経度・緯度）。先頭は出発地、最後は目的地
+  nodeAt: number[]; // 経路の節点（result.nodes）が coords の何番目か
   detailed: boolean; // 線の形を使ったか（false は交差点を直線で結んだ線）
+  heading?: number | null; // 走行中に探し直したときの進む向き（最初の交差点の案内に使う）
   meters: number; // 出発地・目的地から道までの直線を足した距離
   seconds: number;
 }
@@ -111,9 +113,19 @@ export class RouteService {
    * 経路を探す。出発地・目的地それぞれ近い節点を何個か試す（近い点が孤立した短い道のことがあるため）。
    * 見つからなければ null。
    */
-  plan(from: LonLat, to: LonLat, opt: RouteOptions): Plan | null {
+  plan(from: LonLat, to: LonLat, opt: RouteOptions, heading?: number | null): Plan | null {
     const mask = CLASS_RULES[opt.cls].mask;
-    const starts = this.nearest(from, mask);
+    let starts = this.nearest(from, mask, heading == null ? 6 : 12);
+    if (heading != null) {
+      // 走行中に探し直すときは、進んでいる向きの前方（差が 90° 以内）の節点を先に試す（後ろの節点から出ると U ターンになる）
+      const g = this.graph;
+      const cosLat = Math.cos((from.lat * Math.PI) / 180);
+      const ahead = (v: number) => {
+        const brg = (Math.atan2((g.nodeLon[v] / 1e7 - from.lon) * cosLat, g.nodeLat[v] / 1e7 - from.lat) * 180) / Math.PI;
+        return Math.abs(((brg - heading + 540) % 360) - 180) <= 90;
+      };
+      starts = [...starts.filter((s) => ahead(s.node)), ...starts.filter((s) => !ahead(s.node))];
+    }
     const ends = this.nearest(to, mask);
     for (const s of starts) {
       for (const t of ends) {
@@ -123,8 +135,9 @@ export class RouteService {
         const walk = s.meters + t.meters; // 道までの直線（時速 20 km で見積もる）
         return {
           result: r, from, to,
-          coords: [[from.lon, from.lat], ...this.lineOf(r), [to.lon, to.lat]],
+          ...this.geometry(r, from, to),
           detailed: this.hasShape,
+          heading: heading ?? null,
           meters: r.meters + walk,
           seconds: r.seconds + walk / (20 / 3.6),
         };
@@ -133,28 +146,36 @@ export class RouteService {
     return null;
   }
 
-  /** 経路の線（形があれば形、無ければ節点を結ぶ）。 */
-  lineOf(r: RouteResult): [number, number][] {
+  /** 経路の線（出発地・目的地つき）と、節点が線の何番目か。形があれば形、無ければ節点を結ぶ。 */
+  geometry(r: RouteResult, from: LonLat, to: LonLat): { coords: [number, number][]; nodeAt: number[] } {
     const g = this.graph;
-    const out: [number, number][] = [];
+    const coords: [number, number][] = [[from.lon, from.lat]];
+    const nodeAt: number[] = [];
     const push = (lon: number, lat: number) => {
-      const last = out[out.length - 1];
-      if (!last || last[0] !== lon || last[1] !== lat) out.push([lon, lat]);
+      const last = coords[coords.length - 1];
+      if (last[0] !== lon || last[1] !== lat) coords.push([lon, lat]);
     };
-    if (!this.hasShape) {
-      for (const v of r.nodes) push(g.nodeLon[v] / 1e7, g.nodeLat[v] / 1e7);
-      return out;
-    }
-    for (const e of r.edges) {
-      const seg = g.edgeSeg[e];
-      const a = g.segFirst[seg];
-      const b = g.segLast[seg];
-      if (g.edgeFlags[e] & F_REVERSED) {
-        for (let i = b; i >= a; i--) push(g.shapeLon[i] / 1e7, g.shapeLat[i] / 1e7);
-      } else {
-        for (let i = a; i <= b; i++) push(g.shapeLon[i] / 1e7, g.shapeLat[i] / 1e7);
+    const node = (v: number) => {
+      push(g.nodeLon[v] / 1e7, g.nodeLat[v] / 1e7);
+      nodeAt.push(coords.length - 1);
+    };
+    if (r.nodes.length) node(r.nodes[0]);
+    for (let k = 0; k < r.edges.length; k++) {
+      const e = r.edges[k];
+      if (this.hasShape) {
+        const seg = g.edgeSeg[e];
+        const a = g.segFirst[seg];
+        const b = g.segLast[seg];
+        // 両端（節点）を除いた途中の点
+        if (g.edgeFlags[e] & F_REVERSED) {
+          for (let i = b - 1; i > a; i--) push(g.shapeLon[i] / 1e7, g.shapeLat[i] / 1e7);
+        } else {
+          for (let i = a + 1; i < b; i++) push(g.shapeLon[i] / 1e7, g.shapeLat[i] / 1e7);
+        }
       }
+      node(r.nodes[k + 1]);
     }
-    return out;
+    push(to.lon, to.lat);
+    return { coords, nodeAt };
   }
 }

@@ -28,18 +28,25 @@ export interface SimPoint {
   speedKmh: number | null;
 }
 
-export function useGps(): { state: GpsState; start: () => void; startSim: (path: SimPoint[], stepMs?: number) => void } {
+export function useGps(): { state: GpsState; start: () => void; startSim: (path: SimPoint[], stepMs?: number, loop?: boolean) => void } {
   const [state, setState] = useState<GpsState>({ kind: 'off' });
   const watchId = useRef<number | null>(null);
   const lastHeading = useRef<number | null>(null);
   const lastFix = useRef<Fix | undefined>(undefined);
   const simTimer = useRef<number | null>(null);
 
-  const startSim = useCallback((path: SimPoint[], stepMs = 1000) => {
-    if (simTimer.current !== null || watchId.current !== null || path.length === 0) return;
+  // 模擬走行を始める。走っている途中に呼ぶと新しい道筋に置き換える（探し直した経路に乗り換える）。
+  // loop が false なら終点で止まる（最後の位置のまま）。
+  const startSim = useCallback((path: SimPoint[], stepMs = 1000, loop = true) => {
+    if (watchId.current !== null || path.length === 0) return;
+    if (simTimer.current !== null) clearInterval(simTimer.current);
     let i = 0;
     const tick = () => {
       const p = path[Math.min(i, path.length - 1)];
+      if (!loop && i >= path.length - 1 && simTimer.current !== null) {
+        clearInterval(simTimer.current);
+        simTimer.current = null;
+      }
       i = i + 1 >= path.length + 3 ? 0 : i + 1; // 終点で 3 回止まってから最初に戻る
       const fix: Fix = { lon: p.lon, lat: p.lat, accuracy: 5, speedKmh: p.speedKmh, heading: p.heading, time: Date.now() };
       lastFix.current = fix;

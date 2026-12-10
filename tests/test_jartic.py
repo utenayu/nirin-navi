@@ -207,6 +207,17 @@ class Matching(unittest.TestCase):
         sure, maybe = ts[0]
         self.assertEqual(sure, [180])     # 北から南へ入る
         self.assertEqual(maybe, [270])    # 東から西へ入る
+        # 経路探索用の一覧（twostep.json）に節点の番号・座標・向きが出る
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            J.write_outputs(res, self.g, d, 0.1, {'jartic': 'test'})
+            with open(os.path.join(d, 'twostep.json'), encoding='utf-8') as f:
+                (n, lon, lat, s2, m2), = json.load(f)['nodes']
+            self.assertEqual((n, s2, m2), (0, [180], [270]))
+            x, y = self.g.proj.lonlat(self.g.nx[0], self.g.ny[0])
+            self.assertAlmostEqual(lon, float(x), places=6)
+            self.assertAlmostEqual(lat, float(y), places=6)
         # 小回りの標識があれば出さない
         res = J.build(rows + [row('56', shape='1', coords=self.ll(-4, 2))], self.g)
         self.assertEqual(J.two_step(res, self.g), {})
@@ -237,6 +248,8 @@ class Matching(unittest.TestCase):
             with open(os.path.join(d, 'segments.json'), encoding='utf-8') as f:
                 seg = json.load(f)
             self.assertEqual([s[0] for s in seg['speed']], [0])
+            with open(os.path.join(d, 'twostep.json'), encoding='utf-8') as f:
+                self.assertEqual(json.load(f)['nodes'], [])   # 信号機が無いので二段階右折は無い
 
     def test_signal_node(self):
         rows = [row('98', shape='1', coords=self.ll(6, -4)), row('98', shape='1', coords=self.ll(95, 3))]

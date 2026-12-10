@@ -493,6 +493,70 @@ body,
   font-weight: 700;
 }
 
+/* 走行中の案内（縦向きは左下。右はボタンの列） */
+.guide {
+  position: absolute;
+  left: calc(env(safe-area-inset-left) + var(--gap));
+  right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
+  bottom: calc(var(--credit-h) + env(safe-area-inset-bottom) + var(--gap));
+  max-width: 420px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px 8px 8px;
+  background: #0b3d91; /* 案内標識の青 */
+  color: #fff;
+  border: 3px solid #fff;
+  border-radius: 16px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+.guide-arrow {
+  flex: none;
+  line-height: 0;
+}
+.guide-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.guide-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1.15;
+}
+.guide-dist {
+  font-variant-numeric: tabular-nums;
+}
+.guide-twostep {
+  background: var(--accent);
+  color: #000;
+  font-size: 16px;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+.guide-twostep.maybe {
+  background: #fff;
+}
+.guide-sub {
+  font-size: 14px;
+  font-weight: 700;
+}
+.guide.guide-off {
+  background: var(--bad);
+}
+.guide-off .guide-main {
+  font-size: 18px;
+  padding: 8px 4px;
+}
+
 /* 横向き：開始の帯を左半分に寄せる（後に置いて上の規則を上書きする） */
 @media (orientation: landscape) and (max-height: 500px) {
   :root {
@@ -541,5 +605,18 @@ body,
   .alert-sign svg {
     width: 84px;
     height: 84px;
+  }
+  /* 案内は右のボタンの列の左・下（左は速さの列） */
+  .guide {
+    left: auto;
+    width: min(42%, 300px);
+    padding: 4px 10px 4px 6px;
+  }
+  .guide-arrow svg {
+    width: 52px;
+    height: 52px;
+  }
+  .guide-main {
+    font-size: 22px;
   }
 }
