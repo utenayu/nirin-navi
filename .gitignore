@@ -20,3 +20,6 @@ dist/
 
 # macOS
 .DS_Store
+
+# 公開用に置く地図・道路網（Actions の成果物から入れる。大きいので git に入れない）
+web/public/data/

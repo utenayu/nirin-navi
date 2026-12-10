@@ -10,8 +10,11 @@ on:
         description: Geofabrik の地方（asia/japan/…）
         default: 'asia/japan/chubu'
       maxzoom:
-        description: 地図のいちばん細かいズーム（Protomaps の既定は 15）
-        default: '15'
+        description: 地図のいちばん細かいズーム（Protomaps の既定は 15。14 で愛知 59 MiB・15 で 139 MiB）
+        default: '14'
+      limit_mib:
+        description: 区画ファイル 1 個の上限（MiB）。小さいほど最初に取り寄せる量が減り、ファイル数が増える
+        default: '20'
 
 permissions:
   contents: read
@@ -26,6 +29,7 @@ env:
   BBOX: ${{ inputs.bbox }}
   REGION: ${{ inputs.region }}
   MAXZOOM: ${{ inputs.maxzoom }}
+  LIMIT_MIB: ${{ inputs.limit_mib }}
 
 jobs:
   build:
@@ -82,7 +86,7 @@ jobs:
           ls -l "$GITHUB_WORKSPACE/out/area.pmtiles"
 
       - name: 地図を区画ファイルに分ける
-        run: python pipeline/split_pmtiles.py out/area.pmtiles out/tiles --limit-mib 20 --base-max 9
+        run: python pipeline/split_pmtiles.py out/area.pmtiles out/tiles --limit-mib "$LIMIT_MIB" --base-max 9
 
       - name: 道路網を作る
         run: |

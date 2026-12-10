@@ -2,23 +2,19 @@
 <html lang="ja">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>二輪ナビ 速さの計測（段階0）</title>
-    <link rel="stylesheet" href="./src/bench/bench.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="theme-color" content="#111111" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="apple-mobile-web-app-title" content="二輪ナビ" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="./icons/icon-180.png" />
+    <title>二輪ナビ</title>
   </head>
   <body>
-    <main>
-      <h1>経路探索の速さの計測</h1>
-      <p class="note">この端末の中で、愛知県の道路網を使って経路を 45 本探し、かかった時間を測ります。道路網の取り寄せに約 20〜40 MB の通信を使います。Wi-Fi でお試しください。</p>
-      <button id="start" type="button">計測を始める</button>
-      <p id="status" class="status" aria-live="polite">まだ始めていません</p>
-      <section id="result" hidden>
-        <h2>結果</h2>
-        <pre id="text"></pre>
-        <button id="copy" type="button">結果をコピー</button>
-      </section>
-    </main>
-    <footer class="credit">© OpenStreetMap contributors</footer>
-    <script type="module" src="./src/bench/bench.ts"></script>
+    <div id="root"></div>
+    <noscript>この地図は JavaScript を使います。</noscript>
+    <script type="module" src="./src/app/main.tsx"></script>
   </body>
 </html>
