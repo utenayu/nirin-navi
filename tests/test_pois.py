@@ -34,6 +34,10 @@ OSM = """<?xml version='1.0' encoding='UTF-8'?>
 <node id='24' version='1' lat='35.0900000' lon='137.0900000'><tag k='amenity' v='parking'/><tag k='name' v='車だけ'/></node>
 <node id='25' version='1' lat='35.0950000' lon='137.0950000'><tag k='amenity' v='bicycle_parking'/><tag k='moped' v='yes'/><tag k='access' v='customers'/></node>
 <node id='26' version='1' lat='35.0960000' lon='137.0960000'><tag k='amenity' v='bicycle_parking'/></node>
+<node id='30' version='1' lat='35.0700000' lon='137.0100000'><tag k='highway' v='traffic_signals'/></node>
+<node id='31' version='1' lat='35.0701000' lon='137.0100000'><tag k='highway' v='traffic_signals'/></node>
+<node id='32' version='1' lat='35.0710000' lon='137.0100000'><tag k='highway' v='traffic_signals'/><tag k='crossing' v='traffic_signals'/></node>
+<node id='33' version='1' lat='36.0700000' lon='138.0100000'><tag k='highway' v='traffic_signals'/></node>
 <way id='99' version='1'><nd ref='13'/><nd ref='14'/><tag k='highway' v='primary'/><tag k='name' v='国道'/></way>
 <way id='100' version='1'><nd ref='2'/><nd ref='3'/><nd ref='4'/><nd ref='5'/><nd ref='2'/><tag k='building' v='yes'/><tag k='shop' v='convenience'/></way>
 </osm>
@@ -51,6 +55,8 @@ class PoisTest(unittest.TestCase):
         assert P.main([osm, out, '--bbox', '136.9,34.9,137.1,35.1']) == 0
         with open(os.path.join(out, 'pois.json'), encoding='utf-8') as f:
             cls.data = json.load(f)
+        with open(os.path.join(out, 'signals.json'), encoding='utf-8') as f:
+            cls.signals = json.load(f)
 
     @classmethod
     def tearDownClass(cls):
@@ -82,6 +88,11 @@ class PoisTest(unittest.TestCase):
         self.assertTrue(P.is_moto_parking({'amenity': 'motorcycle_parking', 'name': '高蔵寺駅南口バイク駐車場'}))
         # 駐車場は items（コンビニ・ガソリン）に混ぜない
         self.assertEqual(len(self.data['items']), 3)
+
+    def test_signals(self):
+        # 約 11 m の 2 点（交差点の向きごと）は 1 つ、約 110 m 先の横断歩道の信号は別。範囲の外は入れない。平らな並び
+        self.assertEqual(self.signals['signals'], [13701000, 3507000, 13701000, 3507100])
+        self.assertNotIn('signals', self.data)
 
     def test_kind_and_label(self):
         self.assertEqual(P.kind_of({'shop': 'convenience'}), 0)

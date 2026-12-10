@@ -28,6 +28,7 @@ def make(root, sha_turns=SHA, pois=2):
         'address/towns.json': {'towns': [1, 2]},
         'names/names.json': {'items': [1]},
         'pois/pois.json': {'items': [1] * pois},
+        'pois/signals.json': {'signals': [1, 2]},
         'police/police.json': {'items': [1, 2]},
     }
     for rel, obj in files.items():

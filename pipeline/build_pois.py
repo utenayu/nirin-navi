@@ -12,6 +12,9 @@
   access が private / no のもの（従業員用など）は入れない。説明は「有料・30台・24時間」のような短い日本語。
   way・区域は点の平均を代表点にする。同じ種類で 40 m 以内に重なったもの（店の点と建物の way など）は 1 つにする
   （表示名のある方を残す）。
+signals.json（2026-12-11）: {"version", "signals": [経度e5, 緯度e5, 経度e5, 緯度e5, …]}（平らな並び）。highway=traffic_signals
+  の点。交差点の向きごとに置かれた点（SIGNAL_MERGE_M 以内）は 1 つにする。地図の印と「2つ目の信号を右」の案内に使う。
+  起動時に読む pois.json を重くしないため別のファイル。
 範囲: --bbox の四角に代表点が入るもの。
 
 実行: .venv/bin/python pipeline/build_pois.py 入力.osm.pbf 出力フォルダ --bbox 西,南,東,北
@@ -28,6 +31,7 @@ import osmium
 
 KINDS = ['コンビニ', 'ガソリン']
 MERGE_M = 40
+SIGNAL_MERGE_M = 25
 
 
 def kind_of(t):
@@ -108,12 +112,12 @@ def is_camera(o):
     return o.is_node() and o.tags.get('highway') == 'speed_camera'
 
 
-def dedupe(raw):
-    """同じ種類で MERGE_M 以内のものを 1 つにする。raw: [(種類, 経度, 緯度, 表示名)]。表示名のある方を先に残す。"""
+def dedupe(raw, merge_m=MERGE_M):
+    """同じ種類で merge_m 以内のものを 1 つにする。raw: [(種類, 経度, 緯度, 表示名)]。表示名のある方を先に残す。"""
     raw = sorted(raw, key=lambda r: (r[0], r[3] == ''))
     grid = {}
     out = []
-    cell = MERGE_M / 111195.0
+    cell = merge_m / 111195.0
     for k, x, y, name in raw:
         cx, cy = int(x / cell), int(y / cell)
         cos = math.cos(math.radians(y))
@@ -121,7 +125,7 @@ def dedupe(raw):
         for gx in (cx - 1, cx, cx + 1):
             for gy in (cy - 1, cy, cy + 1):
                 for (k2, x2, y2) in grid.get((gx, gy), ()):
-                    if k2 == k and math.hypot((x - x2) * cos, y - y2) * 111195.0 <= MERGE_M:
+                    if k2 == k and math.hypot((x - x2) * cos, y - y2) * 111195.0 <= merge_m:
                         hit = True
         if hit:
             continue
@@ -135,6 +139,7 @@ def collect(pbf, bbox, tmp):
     w, s, e, n = bbox
     raw = []
     parks = []
+    sigs = []
     cams = set()
     keys = osmium.filter.KeyFilter('shop', 'amenity')
     fp = (osmium.FileProcessor(pbf)
@@ -147,6 +152,10 @@ def collect(pbf, bbox, tmp):
         if is_camera(o):
             if o.location.valid() and w <= o.location.lon <= e and s <= o.location.lat <= n:
                 cams.add((int(round(o.location.lon * 1e5)), int(round(o.location.lat * 1e5))))
+            continue
+        if o.is_node() and o.tags.get('highway') == 'traffic_signals':
+            if o.location.valid() and w <= o.location.lon <= e and s <= o.location.lat <= n:
+                sigs.append((0, o.location.lon, o.location.lat, ''))
             continue
         if 'shop' not in o.tags and 'amenity' not in o.tags:   # 道（highway）の線は読み飛ばす
             continue
@@ -166,7 +175,8 @@ def collect(pbf, bbox, tmp):
     # 駐車場は種類 0 として重なりを除き、説明を戻す
     info = {(int(round(x * 1e5)), int(round(y * 1e5))): d for x, y, _, d in parks}
     parking = [[x, y, name, info[(x, y)]] for _, x, y, name in dedupe([(0, x, y, n) for x, y, n, _ in parks])]
-    return dedupe(raw), sorted([list(c) for c in cams]), parking
+    signals = [[x, y] for _, x, y, _ in dedupe(sigs, SIGNAL_MERGE_M)]
+    return dedupe(raw), sorted([list(c) for c in cams]), parking, signals
 
 
 def main(argv=None):
@@ -178,16 +188,19 @@ def main(argv=None):
     bbox = [float(v) for v in a.bbox.split(',')]
     t0 = time.time()
     with tempfile.TemporaryDirectory() as tmp:
-        items, cameras, parking = collect(a.pbf, bbox, tmp)
+        items, cameras, parking, signals = collect(a.pbf, bbox, tmp)
     os.makedirs(a.out_dir, exist_ok=True)
     p = os.path.join(a.out_dir, 'pois.json')
     with open(p, 'w', encoding='utf-8') as f:
         f.write(json.dumps({'version': os.path.basename(a.pbf), 'kinds': KINDS, 'items': items, 'cameras': cameras,
                             'parking': parking},
                            ensure_ascii=False, separators=(',', ':')))
+    with open(os.path.join(a.out_dir, 'signals.json'), 'w', encoding='utf-8') as f:
+        f.write(json.dumps({'version': os.path.basename(a.pbf), 'signals': [v for xy in signals for v in xy]},
+                           separators=(',', ':')))
     counts = [sum(1 for it in items if it[0] == k) for k in range(len(KINDS))]
-    print('印 %d 件（%s）・速度取締機 %d・バイク駐車場 %d・名前あり %d・%.2f MB・%.0f 秒' % (
-        len(items), '・'.join('%s %d' % kc for kc in zip(KINDS, counts)), len(cameras), len(parking),
+    print('印 %d 件（%s）・速度取締機 %d・バイク駐車場 %d・信号機 %d・名前あり %d・%.2f MB・%.0f 秒' % (
+        len(items), '・'.join('%s %d' % kc for kc in zip(KINDS, counts)), len(cameras), len(parking), len(signals),
         sum(1 for it in items if it[3]), os.path.getsize(p) / 1e6, time.time() - t0), flush=True)
     return 0
 

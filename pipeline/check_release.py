@@ -17,7 +17,7 @@ import sys
 NEED = [
     'tiles/manifest.json', 'graph/graph.json', 'graph/turns.json', 'alerts/manifest.json', 'alerts/segments.json',
     'alerts/twostep.json', 'alerts/jartic_source.json', 'address/towns.json', 'names/names.json', 'pois/pois.json', 'graph/motorway.json',
-    'police/police.json',
+    'police/police.json', 'pois/signals.json',
 ]
 # 前の版より小さくなってよい割合（これより減ったら止める）
 SHRINK = 0.8
@@ -51,6 +51,7 @@ def check(root, prev=None):
         '名前': len(load(root, 'names/names.json')['items']),
         'コンビニ・ガソリンスタンド': len(load(root, 'pois/pois.json')['items']),
         '取締りの対象': len(load(root, 'police/police.json')['items']),
+        '信号機': len(load(root, 'pois/signals.json')['signals']) // 2,
         '住所の町字': len(load(root, 'address/towns.json')['towns']),
     }
     for k, v in counts.items():
@@ -58,7 +59,8 @@ def check(root, prev=None):
             problems.append('%s が 0 件' % k)
     if prev:
         old = {f: b for f, b in prev['files']}
-        for name in ('graph/graph.bin.gz.000', 'names/names.json', 'address/towns.json', 'alerts/segments.json', 'pois/pois.json'):
+        for name in ('graph/graph.bin.gz.000', 'names/names.json', 'address/towns.json', 'alerts/segments.json', 'pois/pois.json',
+                     'pois/signals.json'):
             p = os.path.join(root, name)
             if name in old and os.path.isfile(p) and os.path.getsize(p) < old[name] * SHRINK:
                 problems.append('%s が前の版より大きく減った（%d → %d バイト）' % (name, old[name], os.path.getsize(p)))

@@ -2,7 +2,10 @@
 // 印の絵は画面の中で描く（コンビニは緑の丸に買い物かご、ガソリンは赤の丸に給油機、速度取締機は橙の丸にカメラ、
 // バイク駐車場は紫の丸に P と車輪）。
 // 店の名前は拡大したときだけ出す。
+// 信号機（data/pois/signals.json）は数が多い（愛知で約 1 万 2 千）ので別の層にし、ズーム 15 以上で小さな印を出す。
+// 出す・出さないは施設の印と一緒に切り替える。
 import type { Map as MlMap } from 'maplibre-gl';
+import type { SignalsJson } from '../route/signals.ts';
 
 export interface PoisJson {
   version: string;
@@ -29,7 +32,10 @@ export interface PoiCollection {
 }
 
 export const POI_SOURCE = 'go2-pois';
-export const POI_LAYERS = ['go2-pois-icon'];
+export const SIGNAL_SOURCE = 'go2-signals';
+// [0] は施設（押すと札を出す）、[1] は信号機（押しても何もしない）
+export const POI_LAYERS = ['go2-pois-icon', 'go2-signals-icon'];
+const SIGNAL_ICON = 'go2-signal';
 const ICON = ['go2-conveni', 'go2-fuel', 'go2-camera', 'go2-moto-parking'];
 const COLOR = ['#16843a', '#d3382c', '#e8590c', '#6741d9'];
 const PX = 2; // 画素の倍率（Retina で滲まない）
@@ -169,6 +175,77 @@ export function addPoiLayers(map: MlMap, data: PoiCollection, visible: boolean):
       'text-halo-width': 1.6,
     },
   });
+}
+
+/** 信号機の GeoJSON（点だけ・属性なし） */
+export interface SignalCollection {
+  type: 'FeatureCollection';
+  features: { type: 'Feature'; properties: Record<string, never>; geometry: { type: 'Point'; coordinates: [number, number] } }[];
+}
+
+/** 信号機の点を GeoJSON にする */
+export function signalsToGeoJSON(d: SignalsJson): SignalCollection {
+  const features: SignalCollection['features'] = [];
+  for (let i = 0; i + 1 < d.signals.length; i += 2) {
+    features.push({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [d.signals[i] / 1e5, d.signals[i + 1] / 1e5] } });
+  }
+  return { type: 'FeatureCollection', features };
+}
+
+/** 信号機の絵（横向きの灯器: 黒い箱に青・黄・赤の 3 つの丸） */
+function drawSignal(): ImageData {
+  const w = 22;
+  const h = 10;
+  const c = document.createElement('canvas');
+  c.width = w * PX;
+  c.height = h * PX;
+  const g = c.getContext('2d')!;
+  g.scale(PX, PX);
+  // 角の丸い四角（roundRect は Safari 15 以前に無いので弧でつなぐ）
+  const box = (x: number, y: number, bw: number, bh: number, r: number) => {
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + bw, y, x + bw, y + bh, r);
+    g.arcTo(x + bw, y + bh, x, y + bh, r);
+    g.arcTo(x, y + bh, x, y, r);
+    g.arcTo(x, y, x + bw, y, r);
+    g.closePath();
+    g.fill();
+  };
+  g.fillStyle = '#ffffff';
+  box(0, 0, w, h, 3);
+  g.fillStyle = '#2b2b2b';
+  box(1, 1, w - 2, h - 2, 2.4);
+  ['#2fb35a', '#f2b705', '#e03131'].forEach((col, i) => {
+    g.fillStyle = col;
+    g.beginPath();
+    g.arc(5 + i * 6, h / 2, 2.3, 0, Math.PI * 2);
+    g.fill();
+  });
+  return g.getImageData(0, 0, w * PX, h * PX);
+}
+
+/** 信号機の層を足す（施設の印の下に置く。重なったら施設を残す） */
+export function addSignalLayer(map: MlMap, data: SignalCollection, visible: boolean): void {
+  if (!map.hasImage(SIGNAL_ICON)) map.addImage(SIGNAL_ICON, drawSignal(), { pixelRatio: PX });
+  if (!map.getSource(SIGNAL_SOURCE)) map.addSource(SIGNAL_SOURCE, { type: 'geojson', data });
+  if (map.getLayer(POI_LAYERS[1])) return;
+  map.addLayer(
+    {
+      id: POI_LAYERS[1],
+      type: 'symbol',
+      source: SIGNAL_SOURCE,
+      minzoom: 15,
+      layout: {
+        visibility: visible ? 'visible' : 'none',
+        'icon-image': SIGNAL_ICON,
+        'icon-size': ['interpolate', ['linear'], ['zoom'], 15, 0.75, 17, 1],
+        'icon-allow-overlap': true,
+        'icon-ignore-placement': true,
+      },
+    },
+    map.getLayer(POI_LAYERS[0]) ? POI_LAYERS[0] : undefined,
+  );
 }
 
 export function setPoiVisible(map: MlMap, visible: boolean): void {

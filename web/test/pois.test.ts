@@ -2,7 +2,15 @@
 // 実行方法: cd web && npm test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON } from '../src/map/pois.ts';
+import { CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, signalsToGeoJSON } from '../src/map/pois.ts';
+
+test('信号機: 平らな並び [経度e5, 緯度e5, …] を点にする', () => {
+  const g = signalsToGeoJSON({ version: 't', signals: [13700000, 3500000, 13701000, 3507100] });
+  assert.deepEqual(
+    g.features.map((f) => f.geometry.coordinates),
+    [[137, 35], [137.01, 35.071]],
+  );
+});
 
 test('コンビニ・ガソリンは items、速度取締機は種類 2、バイク駐車場は種類 3 で説明つき', () => {
   const g = poisToGeoJSON({

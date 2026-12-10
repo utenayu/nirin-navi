@@ -103,6 +103,7 @@ export function GuidePanel({
             {far && <span className="guide-hw-dist">あと {formatDistance(state.toNext)}</span>}
           </div>
         )}
+        {!far && state.signalNo && <div className="guide-signal">{state.signalNo === 1 ? '次の信号' : `${state.signalNo}つ目の信号`}</div>}
         {!far && next?.twostep && (
           <div className={`guide-twostep ${next.twostep}`}>{next.twostep === 'sure' ? '二段階右折' : '二段階右折かも'}</div>
         )}

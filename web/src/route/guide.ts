@@ -4,6 +4,7 @@ import { CLASS_RULES, type VehicleClass } from './astar.ts';
 import { isLinkClass, roadClass, type Graph } from './graph.ts';
 import { isHighwayEdge, type MotorwayIndex, type MotorwayProfile } from './motorway.ts';
 import type { Plan } from './service.ts';
+import { signalNo, signalWord } from './signals.ts';
 
 export type TurnKind = 'right' | 'left' | 'slightRight' | 'slightLeft' | 'uturn' | 'arrive';
 
@@ -220,6 +221,7 @@ export interface GuideState {
   toNext: number; // 次の地点まで（m）
   remaining: number; // 目的地まで（m）
   remainingSec: number;
+  signalNo: number | null; // 次の曲がる交差点が何個目の信号か（1〜3。言えないときは null）
 }
 
 export interface Speech {
@@ -239,7 +241,8 @@ export function distancePhrase(m: number): string {
 /** 左・右（斜めも左・右と言う。高速の出口の側など） */
 const SIDE: Record<TurnKind, string> = { right: '右', left: '左', slightRight: '右', slightLeft: '左', uturn: '', arrive: '' };
 
-export function turnPhrase(m: Maneuver): string {
+/** 曲がり方の言い方。signal を渡すと「2つ目の信号を右です」（高速の案内・Uターン・目的地には付けない）。 */
+export function turnPhrase(m: Maneuver, signal: number | null = null): string {
   if (m.kind === 'arrive') return '目的地です';
   if (m.hw === 'enter') {
     const from = m.name ? `${m.name}から` : '';
@@ -252,10 +255,11 @@ export function turnPhrase(m: Maneuver): string {
   if (m.hw === 'jct') {
     return `${m.name ? `${m.name}、` : ''}${m.dest ? `${m.dest}方面、` : m.road ? `${m.road}へ、` : ''}${SIDE[m.kind]}方向です`;
   }
-  const base = m.kind === 'uturn' ? 'Uターンです' : `${TURN_WORD[m.kind]}です`;
-  if (m.twostep === 'sure') return `${TURN_WORD[m.kind]}、二段階右折です`;
-  if (m.twostep === 'maybe') return `${TURN_WORD[m.kind]}です。二段階右折の標識に注意してください`;
-  return base;
+  if (m.kind === 'uturn') return 'Uターンです';
+  const pre = signal ? signalWord(signal) : '';
+  if (m.twostep === 'sure') return `${pre}${TURN_WORD[m.kind]}、二段階右折です`;
+  if (m.twostep === 'maybe') return `${pre}${TURN_WORD[m.kind]}です。二段階右折の標識に注意してください`;
+  return `${pre}${TURN_WORD[m.kind]}です`;
 }
 
 const MERGE_M = 30; // これより近い曲がる地点は 1 つにまとめる
@@ -283,13 +287,16 @@ export class Guide {
   private arrivedSaid = false;
   private readonly profile: MotorwayProfile | null;
   private tollSaid = new Set<number>();
+  private readonly signals: number[]; // 道順に沿った信号の交差点の位置（m。signals.ts の signalsAlong）
   /** 最後に経路の上にいたとき、高速（自動車専用道路）の範囲だったか（探し直しで高速の上から出るため） */
   onMotorway = false;
 
-  constructor(plan: Plan, items: Maneuver[], profile?: MotorwayProfile | null) {
+  constructor(plan: Plan, items: Maneuver[], profile?: MotorwayProfile | null, signals?: number[] | null) {
     this.plan = plan;
     this.items = items;
     this.profile = profile ?? null;
+    // 交差点を直線で結んだ経路（線の形がまだ無い）では、信号が線から外れて数がずれるので使わない
+    this.signals = plan.detailed ? (signals ?? []) : [];
     this.cum = cumulative(plan.coords);
     this.total = this.cum[this.cum.length - 1];
     this.offM = plan.detailed ? OFF_ROUTE_M : OFF_ROUTE_ROUGH_M;
@@ -372,6 +379,7 @@ export class Guide {
     const next = this.items.find((m) => m.at > s.along + 5) ?? null;
     const toNext = next ? next.at - s.along : 0;
     const arrived = remaining < 20 || (next?.kind === 'arrive' && toNext < 20);
+    const sigNo = next && !next.hw && next.kind !== 'arrive' && next.kind !== 'uturn' ? signalNo(this.signals, s.along, next.at) : null;
     const speeches: Speech[] = [];
     if (!offRoute && next) {
       const i = this.items.indexOf(next);
@@ -407,7 +415,7 @@ export class Guide {
           done.add('far2');
         }
       } else if (toNext <= far && toNext > near * 2 && !done.has('far')) {
-        speeches.push({ text: `${distancePhrase(toNext)}、${turnPhrase(next)}`, urgent: false });
+        speeches.push({ text: `${distancePhrase(toNext)}、${turnPhrase(next, sigNo)}`, urgent: false });
         done.add('far');
       }
       this.said.set(i, done);
@@ -429,7 +437,7 @@ export class Guide {
     }
     const remainingSec = this.total > 0 ? (this.plan.seconds * remaining) / this.total : 0;
     return {
-      state: { along: s.along, lateral: s.lateral, offRoute, arrived, next, toNext, remaining, remainingSec },
+      state: { along: s.along, lateral: s.lateral, offRoute, arrived, next, toNext, remaining, remainingSec, signalNo: sigNo },
       speeches,
     };
   }

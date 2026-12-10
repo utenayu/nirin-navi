@@ -11,11 +11,12 @@ import { Announcer } from '../alerts/announcer.ts';
 import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
 import { simPathAlongOneway, simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, turnIndex, type TurnIndex, type VehicleClass } from '../route/astar.ts';
-import { addPoiLayers, CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
-import { Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
+import { addPoiLayers, addSignalLayer, signalsToGeoJSON, CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
+import { cumulative, Guide, maneuvers, twoStepIndex, type GuideState, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
 import { blockedEdges, segmentBits, type SegmentsJson } from '../route/restrict.ts';
 import { RoadMatcher, type Match } from '../alerts/roadmatch.ts';
 import { MotorwayIndex, motorwayProfile, type MotorwayJson } from '../route/motorway.ts';
+import { SignalIndex, signalsAlong, type SignalsJson } from '../route/signals.ts';
 import { RouteService, type LonLat, type Plan } from '../route/service.ts';
 import { GuidePanel } from './GuidePanel.tsx';
 import {
@@ -53,7 +54,7 @@ const SIM_DEST = { lon: 136.89925, lat: 35.18405, label: '名古屋城' };
 const REROUTE_MS = 8000; // 探し直しの間をこれだけ空ける
 const CLASS_KEY = 'nirin-navi:class';
 const POLICE_KEY = 'go2:police'; // 取締りの重点路線・可搬式オービスの予定を知らせるか（'0' で知らせない）
-const POI_KEY = 'go2:pois'; // コンビニ・ガソリンスタンド・バイク駐車場・速度取締機の印を出すか（'0' で出さない。走行中の速度取締機の知らせは出す）
+const POI_KEY = 'go2:pois'; // コンビニ・ガソリンスタンド・バイク駐車場・速度取締機・信号機の印を出すか（'0' で出さない。走行中の速度取締機の知らせは出す）
 const OPEN_ZOOM = 15; // 開いて現在地が取れたときの拡大率
 const CLASSES: VehicleClass[] = ['moped', 'small', 'moto'];
 
@@ -84,6 +85,7 @@ declare global {
       pois?: number;
       cameras?: number;
       parking?: number;
+      signals?: number;
       police?: number;
       policeHits?: string[];
     };
@@ -192,6 +194,7 @@ export function App({ data }: { data: DataChoice }) {
   const ALERTS_BASE = new URL('alerts/', data.root).href;
   const GRAPH_BASE = new URL('graph/', data.root).href;
   const POIS_URL = new URL('pois/pois.json', data.root).href;
+  const SIGNALS_URL = new URL('pois/signals.json', data.root).href;
   const POLICE_URL = new URL('police/police.json', data.root).href;
   const box = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
@@ -228,6 +231,7 @@ export function App({ data }: { data: DataChoice }) {
   const turnsRef = useRef<Promise<TurnIndex | null> | null>(null);
   const motorwayRef = useRef<Promise<MotorwayIndex | null> | null>(null);
   const mwIndex = useRef<MotorwayIndex | null>(null); // 高速・有料道路の案内の表（読めたら）
+  const signalsRef = useRef<SignalIndex | null>(null); // 信号機（「2つ目の信号を右」の案内に使う。読めたら）
   const announceGuide = useRef(false); // 走行中に目的地を決めたら、案内の始まりを言う
   const firstFix = useRef(false);
   const [poiPick, setPoiPick] = useState<{ lon: number; lat: number; k: number; name: string; info: string } | null>(null);
@@ -404,6 +408,16 @@ export function App({ data }: { data: DataChoice }) {
               }
             })
             .catch((err) => console.warn('コンビニ・ガソリンスタンド・速度取締機の印を読めません', err));
+          // 信号機（読めなければ印も「何個目の信号」の案内も出さない。古いデータの版には無い）
+          void fetch(SIGNALS_URL)
+            .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`signals.json を取り寄せられません（${r.status}）`))))
+            .then((d: SignalsJson) => {
+              if (!mapRef.current) return;
+              signalsRef.current = new SignalIndex(d);
+              addSignalLayer(m, signalsToGeoJSON(d), showPoisRef.current);
+              if (window.__nv) window.__nv.signals = signalsRef.current.size;
+            })
+            .catch((err) => console.warn('信号機の印を読めません', err));
           // 取締りの重点路線・可搬式オービスの予定（読めなければ出さない。古いデータの版には無い）
           void fetch(POLICE_URL)
             .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`police.json を取り寄せられません（${r.status}）`))))
@@ -867,7 +881,8 @@ export function App({ data }: { data: DataChoice }) {
       return;
     }
     const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined, mwIndex.current);
-    const g = new Guide(plan, items, motorwayProfile(svc.graph, plan, CLASS_RULES[cls].mask, mwIndex.current));
+    const sig = signalsRef.current && plan.detailed ? signalsAlong(plan.coords, cumulative(plan.coords), signalsRef.current) : null;
+    const g = new Guide(plan, items, motorwayProfile(svc.graph, plan, CLASS_RULES[cls].mask, mwIndex.current), sig);
     if (!guideRef.current && announceGuide.current && dest) {
       announceGuide.current = false;
       say(`${dest.label}まで案内します。およそ${formatDuration(plan.seconds)}です`, true);
@@ -1381,7 +1396,7 @@ export function App({ data }: { data: DataChoice }) {
             aria-pressed={showPois}
             onClick={() => togglePois(!showPois)}
           >
-            コンビニ・ガソリンスタンド・バイク駐車場・速度取締機：{showPois ? '表示する' : '表示しない'}
+            コンビニ・ガソリンスタンド・バイク駐車場・速度取締機・信号機：{showPois ? '表示する' : '表示しない'}
           </button>
           <button
             type="button"
