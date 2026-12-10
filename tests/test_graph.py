@@ -4,6 +4,8 @@
 実行方法: .venv/bin/python -m unittest tests.test_graph -v
 """
 import gzip
+import hashlib
+import json
 import os
 import shutil
 import sys
@@ -60,12 +62,24 @@ class GraphTest(unittest.TestCase):
         osm = os.path.join(cls.dir, 'a.osm')
         write_osm(osm)
         out = os.path.join(cls.dir, 'out')
-        rc = bg.main([osm, out, '--bbox', '136.9,34.9,137.1,35.1', '--tmp', cls.dir])
+        # 切る大きさを約 500 バイトにして、必ず複数のファイルに分かれるようにする
+        rc = bg.main([osm, out, '--bbox', '136.9,34.9,137.1,35.1', '--tmp', cls.dir, '--part-mib', '0.0005'])
         assert rc == 0
-        raw = os.path.join(cls.dir, 'graph.bin')
-        with gzip.open(os.path.join(out, 'graph.bin.gz')) as fi, open(raw, 'wb') as fo:
-            shutil.copyfileobj(fi, fo)
-        cls.meta, cls.g = gf.read_graph(raw)
+        with open(os.path.join(out, 'graph.json')) as f:
+            cls.info = json.load(f)
+        cls.g = {}
+        for part in ('core', 'shape'):
+            fi = cls.info['files'][part]
+            buf = b''.join(open(os.path.join(out, n), 'rb').read() for n in fi['parts'])
+            assert hashlib.sha256(buf).hexdigest() == fi['sha256_gz']
+            raw = os.path.join(cls.dir, part + '.bin')
+            with open(raw, 'wb') as fo:
+                fo.write(gzip.decompress(buf))
+            meta, arrays = gf.read_graph(raw)
+            assert meta['part'] == part
+            if part == 'core':
+                cls.meta = meta
+            cls.g.update(arrays)
 
     @classmethod
     def tearDownClass(cls):
@@ -126,6 +140,10 @@ class GraphTest(unittest.TestCase):
         _, f = e[(self.p(2), self.p(1))]
         self.assertTrue(f & gf.F_REVERSED)
         self.assertEqual((f >> gf.CLASS_SHIFT) & 15, gf.HIGHWAY_CLASS['residential'])
+
+    def test_parts(self):
+        for part in ('core', 'shape'):
+            self.assertGreater(len(self.info['files'][part]['parts']), 1, part)
 
     def test_access_bits_restricted(self):
         # 高速道路で access=no でも motorcycle=yes なら 126cc 以上だけ（原付二種は不可）

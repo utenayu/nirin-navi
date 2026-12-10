@@ -1,0 +1,62 @@
+[hidden] { display: none !important; }
+
+:root {
+  color-scheme: dark;
+  --fg: #ffffff;
+  --bg: #000000;
+  --accent: #ffd400;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, "Hiragino Sans", sans-serif;
+  font-size: 20px;
+  line-height: 1.5;
+}
+
+main {
+  padding: max(16px, env(safe-area-inset-top)) 16px 72px;
+}
+
+h1 { font-size: 26px; margin: 8px 0 12px; }
+h2 { font-size: 22px; }
+.note { font-size: 17px; color: #dddddd; }
+
+button {
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  margin: 16px 0;
+  border: 0;
+  border-radius: 14px;
+  background: var(--accent);
+  color: #000000;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+button:disabled { opacity: 0.5; }
+
+.status { font-size: 20px; font-weight: 700; }
+
+pre {
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 15px;
+  background: #1a1a1a;
+  padding: 12px;
+  border-radius: 8px;
+}
+
+.credit {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 6px 12px max(6px, env(safe-area-inset-bottom));
+  background: rgba(0, 0, 0, 0.85);
+  font-size: 13px;
+  text-align: right;
+}

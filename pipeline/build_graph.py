@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""OSM の .osm.pbf から、端末の中で経路探索する道路網（graph.bin.gz）を作る。段階 0 の版（v0）。
+"""OSM の .osm.pbf から、端末の中で経路探索する道路網を作る。段階 0 の版（v0）。
 
 v0 で入れていないもの（後の段階で足す）: 曲がる向きの規制（OSM の turn restriction・JARTIC の指定方向外）、
 JARTIC の規制（時間帯の通行止め・最高速度）、一方通行の除外（oneway:moped など）。
 通れる区分の決め方（access_bits）は仮。日本の OSM での motorcycle / moped の使い分けは段階 3 で確かめる。
 
 使い方: python pipeline/build_graph.py 入力.osm.pbf 出力フォルダ --bbox 西,南,東,北 [--tmp 作業用フォルダ]
-出力: graph.bin.gz（gzip -9）、graph.json（件数・大きさ）
+出力: graph.bin.gz.000…（経路探索の核）、shape.bin.gz.000…（線の形）、graph.json（件数・大きさ・分けたファイル名）
+      gzip -9 したものを --part-mib（既定 20）ごとに切る。Cloudflare Pages の 1 ファイル 25 MiB の上限のため
 """
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -198,12 +200,39 @@ def build(refs, lons, lats, offs, wflags, woneway, wspeed):
     return arrays, stats
 
 
+def write_split(path, arrays, header, part, part_mib):
+    """part を書いて gzip し、part_mib ごとに切る（path.gz.000, .001, …）。端末はつなげてから解く。"""
+    write_graph(path, arrays, header, part)
+    with open(path, 'rb') as fi, gzip.open(path + '.gz', 'wb', compresslevel=9) as fo:
+        shutil.copyfileobj(fi, fo)
+    info = {'bytes_raw': os.path.getsize(path), 'bytes_gz': os.path.getsize(path + '.gz'), 'parts': []}
+    h = hashlib.sha256()
+    size = int(part_mib * 1024 * 1024)
+    with open(path + '.gz', 'rb') as f:
+        i = 0
+        while True:
+            chunk = f.read(size)
+            if not chunk:
+                break
+            h.update(chunk)
+            name = '%s.gz.%03d' % (os.path.basename(path), i)
+            with open(os.path.join(os.path.dirname(path), name), 'wb') as fo:
+                fo.write(chunk)
+            info['parts'].append(name)
+            i += 1
+    info['sha256_gz'] = h.hexdigest()
+    os.remove(path)
+    os.remove(path + '.gz')
+    return info
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('pbf')
     ap.add_argument('out')
     ap.add_argument('--bbox', required=True, help='西,南,東,北（度）')
     ap.add_argument('--tmp', default=None)
+    ap.add_argument('--part-mib', type=float, default=20.0, help='1 ファイルの上限（MiB）')
     a = ap.parse_args(argv)
     bbox = [float(v) for v in a.bbox.split(',')]
     os.makedirs(a.out, exist_ok=True)
@@ -219,22 +248,20 @@ def main(argv=None):
             shutil.rmtree(tmp, ignore_errors=True)
     t1 = time.time()
     arrays, stats = build(*cols)
-    raw = os.path.join(a.out, 'graph.bin')
-    write_graph(raw, arrays, {'bbox': bbox, 'built': time.strftime('%Y-%m-%dT%H:%M:%S%z'), **stats})
-    with open(raw, 'rb') as fi, gzip.open(raw + '.gz', 'wb', compresslevel=9) as fo:
-        shutil.copyfileobj(fi, fo)
-    stats['bytes_raw'] = os.path.getsize(raw)
-    stats['bytes_gz'] = os.path.getsize(raw + '.gz')
-    os.remove(raw)
+    header = {'bbox': bbox, 'built': time.strftime('%Y-%m-%dT%H:%M:%S%z'), **stats}
+    stats['files'] = {}
+    for part, name in (('core', 'graph.bin'), ('shape', 'shape.bin')):
+        stats['files'][part] = write_split(os.path.join(a.out, name), arrays, header, part, a.part_mib)
     stats['sec_read'] = round(t1 - t0, 1)
     stats['sec_build'] = round(time.time() - t1, 1)
     with open(os.path.join(a.out, 'graph.json'), 'w') as f:
         json.dump(stats, f, ensure_ascii=False, indent=1)
     print('道路網: way %(ways)d / 点 %(points)d / 節点 %(nodes)d / 区間 %(segments)d / 有向 %(edges)d' % stats)
-    print('大きさ: 圧縮前 %.1f MB / gzip %.1f MB（読み %.0f 秒・組み立て %.0f 秒）'
-          % (stats['bytes_raw'] / 1e6, stats['bytes_gz'] / 1e6, stats['sec_read'], stats['sec_build']))
+    for part, info in stats['files'].items():
+        print('%s: 圧縮前 %.1f MB / gzip %.1f MB / %d 個に分割'
+              % (part, info['bytes_raw'] / 1e6, info['bytes_gz'] / 1e6, len(info['parts'])))
+    print('読み %.0f 秒・組み立て %.0f 秒' % (stats['sec_read'], stats['sec_build']))
     return 0
-
 
 if __name__ == '__main__':
     sys.exit(main())

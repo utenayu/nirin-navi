@@ -35,32 +35,39 @@ HIGHWAY_CLASS = {
     'residential': 12, 'living_street': 13, 'road': 14, 'service': 15,
 }
 
-# 配列の並び（名前, numpy の型）。画面側も同じ順に読む
-LAYOUT = [
-    ('node_lon', 'int32'), ('node_lat', 'int32'),
-    ('csr_offset', 'uint32'),
-    ('edge_to', 'uint32'), ('edge_len_dm', 'uint32'), ('edge_flags', 'uint16'), ('edge_speed', 'uint8'),
-    ('edge_seg', 'uint32'),
-    ('seg_first', 'uint32'), ('seg_last', 'uint32'),
-    ('shape_lon', 'int32'), ('shape_lat', 'int32'),
-]
+# 配列の並び（名前, numpy の型）。画面側も見出しの arrays の順に読む。
+# core は経路探索に使う核（端末が最初に読む）、shape は線を描くための形（後から読む）
+LAYOUTS = {
+    'core': [
+        ('node_lon', 'int32'), ('node_lat', 'int32'),
+        ('csr_offset', 'uint32'),
+        ('edge_to', 'uint32'), ('edge_len_dm', 'uint32'), ('edge_flags', 'uint16'), ('edge_speed', 'uint8'),
+        ('edge_seg', 'uint32'),
+    ],
+    'shape': [
+        ('seg_first', 'uint32'), ('seg_last', 'uint32'),
+        ('shape_lon', 'int32'), ('shape_lat', 'int32'),
+    ],
+}
 
 
-def write_graph(path, arrays, header):
-    """arrays: LAYOUT の名前 → numpy 配列。header: 見出しに足す項目。"""
+def write_graph(path, arrays, header, part='core'):
+    """arrays: 名前 → numpy 配列。header: 見出しに足す項目。part: LAYOUTS のどれを書くか。"""
+    layout = LAYOUTS[part]
     meta = dict(header)
     meta['format'] = 'NVG0'
+    meta['part'] = part
     meta['flags'] = FLAG_NAMES
     meta['class_shift'] = CLASS_SHIFT
     meta['highway_class'] = HIGHWAY_CLASS
-    meta['arrays'] = [{'name': n, 'dtype': t, 'count': int(len(arrays[n]))} for n, t in LAYOUT]
+    meta['arrays'] = [{'name': n, 'dtype': t, 'count': int(len(arrays[n]))} for n, t in layout]
     hj = json.dumps(meta, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     with open(path, 'wb') as f:
         f.write(MAGIC)
         f.write(struct.pack('<I', len(hj)))
         f.write(hj)
         pos = 8 + len(hj)
-        for n, t in LAYOUT:
+        for n, t in layout:
             pad = (-pos) % 8
             f.write(b'\0' * pad)
             pos += pad
