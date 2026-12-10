@@ -27,7 +27,7 @@ export interface Position {
   speedKmh: number | null;
 }
 
-export type AlertKind = 'wrongway' | 'closed' | 'noentry' | 'closedAhead' | 'stop' | 'twostep' | 'twostepMaybe';
+export type AlertKind = 'wrongway' | 'closed' | 'noentry' | 'closedAhead' | 'stop' | 'twostep' | 'twostepMaybe' | 'camera';
 
 export interface Alert {
   id: string;
@@ -52,6 +52,7 @@ const PRIORITY: Record<AlertKind, number> = {
   stop: 4,
   twostep: 5,
   twostepMaybe: 6,
+  camera: 7,
 };
 
 // ---- 時間の条件 --------------------------------------------------------------
@@ -198,7 +199,31 @@ export const LIMITS = {
   closedAhead: 60,
   twoStepAhead: 150,
   twoStepLateral: 20,
+  cameraAhead: 300, // 速度取締機（OSM の highway=speed_camera）を知らせる前方の距離
+  cameraLateral: 25,
 };
+
+/**
+ * 前方の速度取締機の警告。cams は [経度e5, 緯度e5]（pois.json の cameras）。動いているときだけ、進む向きの
+ * 前方 cameraAhead m 以内・横に cameraLateral m 以内のものを近い順に返す（OSM の向きの印は道の線の向きに対するもので、
+ * 点だけでは読めないので使わない）。
+ */
+export function cameraAlerts(cams: [number, number][], pos: Position): Alert[] {
+  if (pos.heading === null || !cams.length) return [];
+  const L = local(pos.lon, pos.lat);
+  const [hx, hy] = unit(pos.heading);
+  const out: Alert[] = [];
+  const near = LIMITS.cameraAhead / 111000 + 0.001;
+  for (const [xe5, ye5] of cams) {
+    const lon = xe5 / 1e5;
+    const lat = ye5 / 1e5;
+    if (Math.abs(lat - pos.lat) > near || Math.abs(lon - pos.lon) > near * 1.3) continue;
+    const a = ahead(L, hx, hy, lon, lat);
+    if (a.along < 0 || a.along > LIMITS.cameraAhead || a.lateral > LIMITS.cameraLateral) continue;
+    out.push({ id: `cam:${xe5},${ye5}`, kind: 'camera', dist: a.along });
+  }
+  return out.sort((a, b) => a.dist - b.dist);
+}
 
 /**
  * 今の位置の警告を決める。road は道路網で見分けた逆走・進入禁止（roadmatch.ts）。渡されたときは、

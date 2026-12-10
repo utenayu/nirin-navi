@@ -1,12 +1,18 @@
-// コンビニとガソリンスタンドの印（data/pois/pois.json。pipeline/build_pois.py が OSM から作る）。
-// 印の絵は画面の中で描く（コンビニは緑の丸に買い物かご、ガソリンは赤の丸に給油機）。店の名前は拡大したときだけ出す。
+// コンビニ・ガソリンスタンド・速度取締機の印（data/pois/pois.json。pipeline/build_pois.py が OSM から作る）。
+// 印の絵は画面の中で描く（コンビニは緑の丸に買い物かご、ガソリンは赤の丸に給油機、速度取締機は橙の丸にカメラ）。
+// 店の名前は拡大したときだけ出す。
 import type { Map as MlMap } from 'maplibre-gl';
 
 export interface PoisJson {
   version: string;
   kinds: string[];
   items: [number, number, number, string][]; // [種類, 経度e5, 緯度e5, 表示名]
+  cameras?: [number, number][]; // 速度取締機 [経度e5, 緯度e5]（2026-12-11 から。地図では種類 2 として描く）
 }
+
+/** 地図の上の種類の番号 → 名前（2 は cameras から足す） */
+export const POI_KIND_NAME = ['コンビニ', 'ガソリンスタンド', '速度取締機'];
+export const CAMERA_KIND = 2;
 
 /** 印の GeoJSON（点だけ） */
 export interface PoiCollection {
@@ -21,16 +27,20 @@ export interface PoiCollection {
 
 export const POI_SOURCE = 'go2-pois';
 export const POI_LAYERS = ['go2-pois-icon'];
-const ICON = ['go2-conveni', 'go2-fuel'];
-const COLOR = ['#16843a', '#d3382c'];
+const ICON = ['go2-conveni', 'go2-fuel', 'go2-camera'];
+const COLOR = ['#16843a', '#d3382c', '#e8590c'];
 const PX = 2; // 画素の倍率（Retina で滲まない）
 const SIZE = 26; // 印の大きさ（CSS の画素）
 
-/** pois.json を GeoJSON にする。 */
+/** pois.json を GeoJSON にする（速度取締機は種類 2 の印として後ろに足す）。 */
 export function poisToGeoJSON(d: PoisJson): PoiCollection {
+  const rows: [number, number, number, string][] = [
+    ...d.items,
+    ...(d.cameras ?? []).map(([x, y]): [number, number, number, string] => [CAMERA_KIND, x, y, '']),
+  ];
   return {
     type: 'FeatureCollection',
-    features: d.items.map(([k, x, y, name], i) => ({
+    features: rows.map(([k, x, y, name], i) => ({
       type: 'Feature',
       id: i,
       properties: { k, name, icon: ICON[k] ?? ICON[0] },
@@ -72,6 +82,20 @@ function drawIcon(kind: number): ImageData {
     g.lineTo(8.4, 19);
     g.closePath();
     g.fill();
+  } else if (kind === CAMERA_KIND) {
+    // カメラ: 本体・レンズ・前の箱
+    g.fillRect(5.5, 9.5, 12, 8.5);
+    g.beginPath();
+    g.moveTo(17.5, 11.5);
+    g.lineTo(21, 9.5);
+    g.lineTo(21, 18);
+    g.lineTo(17.5, 16);
+    g.closePath();
+    g.fill();
+    g.fillStyle = COLOR[kind];
+    g.beginPath();
+    g.arc(11.5, 13.75, 2.6, 0, Math.PI * 2);
+    g.fill();
   } else {
     // 給油機: 本体・窓・ホース
     g.fillRect(8, 6.5, 7.5, 13);
@@ -107,7 +131,7 @@ export function addPoiLayers(map: MlMap, data: PoiCollection, visible: boolean):
       'icon-image': ['get', 'icon'],
       'icon-size': ['interpolate', ['linear'], ['zoom'], 12.5, 0.7, 15, 1],
       'icon-allow-overlap': ['step', ['zoom'], false, 15, true],
-      // ガソリンを先に置く（重なったときに残す。走行中に探すことが多いため）
+      // 速度取締機 → ガソリン → コンビニの順に先に置く（重なったときに残す）
       'symbol-sort-key': ['-', 1, ['get', 'k']],
       'text-field': ['step', ['zoom'], '', 15.5, ['get', 'name']],
       'text-font': ['Noto Sans Medium'],

@@ -1,7 +1,7 @@
 // 警告の判定（src/alerts/engine.ts）の試験。原点（経度 137・緯度 35）のまわりの m 単位で地物を置く。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, inWindow, ruleApplies, type Cell, type Rule } from '../src/alerts/engine.ts';
+import { cameraAlerts, evaluate, inWindow, ruleApplies, type Cell, type Rule } from '../src/alerts/engine.ts';
 
 const LON0 = 137;
 const LAT0 = 35;
@@ -113,4 +113,25 @@ test('時間の窓: 日付をまたぐ・曜日・祝日', () => {
   const r: Rule = { m: 7, w: null, x: [[0, 2400, 3, 7]] };
   assert.equal(ruleApplies(r, MOTO, new Date('2026-11-23T03:00:00Z')), false);
   assert.equal(ruleApplies(r, MOTO, new Date('2026-11-24T03:00:00Z')), true);
+});
+
+test('速度取締機: 進む向きの前方 300 m 以内・横 25 m 以内だけ、近い順', () => {
+  const e5 = (x: number, y: number): [number, number] => {
+    const [lon, lat] = ll(x, y);
+    return [Math.round(lon * 1e5), Math.round(lat * 1e5)];
+  };
+  const cams = [e5(0, 200), e5(0, 120), e5(0, -50), e5(40, 150), e5(0, 340), e5(10, 280)];
+  const got = cameraAlerts(cams, pos(0, 0, 0));
+  assert.deepEqual(
+    got.map((a) => [a.kind, Math.round(a.dist / 10) * 10]),
+    [
+      ['camera', 120],
+      ['camera', 200],
+      ['camera', 280],
+    ],
+    '後ろ・横 40 m・340 m 先は出さない',
+  );
+  assert.ok(got.every((a) => a.id.startsWith('cam:')));
+  assert.deepEqual(cameraAlerts(cams, pos(0, 0, null)), [], '止まっている（向きが無い）ときは出さない');
+  assert.deepEqual(cameraAlerts(cams, pos(0, 0, 180)).length, 1, '南へ進むと後ろの 50 m だけが前方');
 });

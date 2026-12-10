@@ -15,6 +15,7 @@ export const PHRASE: Record<AlertKind, string> = {
   stop: 'この先、一時停止です',
   twostep: 'この先の交差点で右折するときは、二段階右折です',
   twostepMaybe: '二段階右折の標識に注意してください',
+  camera: 'この先、速度取締機があります',
 };
 
 const REPEAT_MS: Partial<Record<AlertKind, number>> = { wrongway: 8000, closed: 20000 };

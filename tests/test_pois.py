@@ -23,6 +23,11 @@ OSM = """<?xml version='1.0' encoding='UTF-8'?>
 <node id='8' version='1' lat='36.5000000' lon='138.5000000'><tag k='amenity' v='fuel'/><tag k='brand' v='ENEOS'/></node>
 <node id='9' version='1' lat='35.0100500' lon='137.0100000'><tag k='amenity' v='fuel'/><tag k='name' v='出光 本町SS'/></node>
 <node id='10' version='1' lat='35.0300000' lon='137.0300000'><tag k='shop' v='convenience'/><tag k='brand:ja' v='ローソン'/><tag k='brand' v='Lawson'/></node>
+<node id='11' version='1' lat='35.0400000' lon='137.0400000'><tag k='highway' v='speed_camera'/><tag k='direction' v='forward'/></node>
+<node id='12' version='1' lat='36.0400000' lon='138.0400000'><tag k='highway' v='speed_camera'/></node>
+<node id='13' version='1' lat='35.0500000' lon='137.0500000'/>
+<node id='14' version='1' lat='35.0510000' lon='137.0500000'/>
+<way id='99' version='1'><nd ref='13'/><nd ref='14'/><tag k='highway' v='primary'/><tag k='name' v='国道'/></way>
 <way id='100' version='1'><nd ref='2'/><nd ref='3'/><nd ref='4'/><nd ref='5'/><nd ref='2'/><tag k='building' v='yes'/><tag k='shop' v='convenience'/></way>
 </osm>
 """
@@ -53,6 +58,10 @@ class PoisTest(unittest.TestCase):
             [0, 13703000, 3503000, 'ローソン'],
             [1, 13701000, 3501005, '出光 本町SS'],
         ])
+
+    def test_cameras(self):
+        # 速度取締機は items と別の項目。範囲の外は入れない。道の線は印にならない
+        self.assertEqual(self.data['cameras'], [[13704000, 3504000]])
 
     def test_kind_and_label(self):
         self.assertEqual(P.kind_of({'shop': 'convenience'}), 0)

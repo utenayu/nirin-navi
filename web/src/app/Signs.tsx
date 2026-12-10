@@ -64,6 +64,19 @@ function TwoStepSign({ maybe }: { maybe: boolean }) {
   );
 }
 
+// 速度取締機（標識ではないので、橙の丸にカメラの形）
+function CameraSign() {
+  return (
+    <svg viewBox="0 0 100 100" role="img" aria-label="速度取締機">
+      <circle cx="50" cy="50" r="46" fill="#e8590c" stroke="#fff" strokeWidth="5" />
+      <rect x="20" y="36" width="50" height="34" rx="6" fill="#fff" />
+      <path d="M70 46 L84 38 L84 68 L70 60 Z" fill="#fff" />
+      <circle cx="45" cy="53" r="10" fill="#e8590c" />
+      <circle cx="45" cy="53" r="5" fill="#fff" />
+    </svg>
+  );
+}
+
 export const ALERT_TEXT: Record<AlertKind, string> = {
   wrongway: '逆走しています',
   closed: '通行止めの道',
@@ -72,6 +85,7 @@ export const ALERT_TEXT: Record<AlertKind, string> = {
   stop: 'この先 一時停止',
   twostep: '右折は二段階',
   twostepMaybe: '二段階右折かも（標識を確認）',
+  camera: 'この先 速度取締機',
 };
 
 export function AlertSign({ kind }: { kind: AlertKind }) {
@@ -88,5 +102,7 @@ export function AlertSign({ kind }: { kind: AlertKind }) {
       return <TwoStepSign maybe={false} />;
     case 'twostepMaybe':
       return <TwoStepSign maybe={true} />;
+    case 'camera':
+      return <CameraSign />;
   }
 }
