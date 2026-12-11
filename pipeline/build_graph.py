@@ -10,7 +10,9 @@
 出力: graph.bin.gz.000…（経路探索の核）、shape.bin.gz.000…（線の形）、graph.json（件数・大きさ・分けたファイル名）、
       turns.json（曲がる向きの規制。{"source": {"graph_core_sha256"}, "turns": [[経由の節点, 入る区間, 出る区間, only], …]}）
       motorway.json（高速・有料道路の案内。2026-12-11）: {"source": {"graph_core_sha256"}, "names": [字…],
-        "segs": [[区間, 道の名前の番号, 方面の番号], …]（高速・自動車専用道路・有料道路の区間。番号が無ければ -1）,
+        "segs": [[区間, 道の名前の番号, 方面の番号, 路線番号の番号, 車線数, turn:lanes の番号, destination:ref の番号,
+                  destination:lanes の番号], …]（高速・自動車専用道路・有料道路の区間。番号が無ければ -1、車線数が無ければ 0。
+                  4 つ目からは 2026-12-11 に案内板のために足した）,
         "junctions": [[節点, 名前の番号, 番号の字], …]（OSM の highway=motorway_junction。○○IC・○○JCT）,
         "tolls": [[経度e5, 緯度e5, 名前の番号], …]（barrier=toll_booth。料金所）}
       gzip -9 したものを --part-mib（既定 20）ごとに切る。Cloudflare Pages の 1 ファイル 25 MiB の上限のため
@@ -159,8 +161,14 @@ def collect(pbf, bbox, tmp):
             dest = (tags.get('destination') or '').replace(';', '・')
             dref = (tags.get('destination:ref') or '').replace(';', '・')
             name = tags.get('name:ja') or tags.get('name') or tags.get('ref') or ''
-            if name or dest or dref:
-                extra['winfo'][len(wids) - 1] = (name, dest or dref)
+            # 案内板（2026-12-11）: 路線番号（E1A・C3）、車線数、車線ごとの行き先（turn:lanes）、行き先の路線番号、車線ごとの方面
+            ref = (tags.get('ref') or '').strip()
+            ln = (tags.get('lanes') or '').strip()
+            lanes = int(ln) if ln.isdigit() and 0 < int(ln) <= 8 else 0
+            tl = (tags.get('turn:lanes') or '').strip()
+            dl = (tags.get('destination:lanes') or '').strip()
+            if name or dest or dref or ref or lanes or tl:
+                extra['winfo'][len(wids) - 1] = (name, dest or dref, ref, lanes, tl, dref, dl)
     return (np.frombuffer(refs, np.int64), np.frombuffer(lons, np.int32), np.frombuffer(lats, np.int32),
             np.frombuffer(offs, np.int64), np.frombuffer(flags, np.uint16), np.frombuffer(oneway, np.int8),
             np.frombuffer(speed, np.uint8)), np.frombuffer(wids, np.int64), extra
@@ -313,8 +321,8 @@ def motorway_info(extra, topo):
     winfo = extra['winfo']
     for sid, wi in enumerate(topo['seg_way'].tolist()):
         if wi in winfo:
-            name, dest = winfo[wi]
-            segs.append([sid, ix(name), ix(dest)])
+            name, dest, ref, lanes, tl, dref, dl = winfo[wi]
+            segs.append([sid, ix(name), ix(dest), ix(ref), lanes, ix(tl), ix(dref), ix(dl)])
     node_osm = topo['node_osm']
     junctions, off = [], 0
     for osm_id, name, ref in extra['junctions']:

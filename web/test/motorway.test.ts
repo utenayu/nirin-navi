@@ -7,7 +7,7 @@ import { test } from 'node:test';
 
 import { CLASS_SHIFT, F_MOPED, F_MOTO, F_MOTORWAY, F_SMALL, type Graph } from '../src/route/graph.ts';
 import { Guide, maneuvers, turnPhrase } from '../src/route/guide.ts';
-import { MotorwayIndex, motorwayProfile, type MotorwayJson } from '../src/route/motorway.ts';
+import { MotorwayIndex, motorwayProfile, routeParts, type MotorwayJson } from '../src/route/motorway.ts';
 import { RouteService } from '../src/route/service.ts';
 
 const LON0 = 137;
@@ -162,4 +162,15 @@ test('高速の上で探し直すときは、前方の同じ向きの高速の�
   assert.equal(onMw.result.nodes[0], 30, '前方の本線の節点（反対車線の 12 でない）');
   const plain = svc.plan(from, to, { cls: 'moto' }, 90, false)!;
   assert.equal(plain.result.nodes[0], 21, '高速と分からなければ近くの一般道から');
+});
+
+test('ルート線を高速・有料道路の部分とほかに分け、つなぎ目の点は両方に入れる', () => {
+  const { g, plan } = setup();
+  const parts = routeParts(g, plan);
+  assert.deepEqual(parts.map((p) => p.hw), [false, true, false], '一般道・高速（入口ランプから出口ランプまで）・一般道');
+  const at = (v: number) => plan.coords[plan.nodeAt[plan.result.nodes.indexOf(v)]];
+  assert.deepEqual(parts[1].coords[0], at(1), '高速の部分は入口ランプの始め（節点 1）から');
+  assert.deepEqual(parts[1].coords[parts[1].coords.length - 1], at(7), '出口ランプの終わり（節点 7）まで');
+  assert.deepEqual(parts[0].coords[parts[0].coords.length - 1], parts[1].coords[0], 'つなぎ目が同じ点');
+  assert.equal(parts.reduce((n, p) => n + p.coords.length, 0), plan.coords.length + parts.length - 1, '点を落とさない');
 });

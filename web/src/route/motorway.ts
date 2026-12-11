@@ -7,7 +7,9 @@ import type { Plan } from './service.ts';
 export interface MotorwayJson {
   source?: { graph_core_sha256?: string };
   names: string[];
-  segs: [number, number, number][]; // [区間, 道の名前の番号, 方面の番号]（無ければ -1）
+  // [区間, 道の名前の番号, 方面の番号, 路線番号の番号, 車線数, turn:lanes の番号, destination:ref の番号, destination:lanes の番号]
+  // （無ければ -1・車線数は 0。4 つ目からは 2026-12-11 に案内板のために足した。古いデータには無い）
+  segs: [number, number, number, number?, number?, number?, number?, number?][];
   junctions: [number, number, string][]; // [節点, 名前の番号, 番号の字]
   tolls: [number, number, number][]; // [経度e5, 緯度e5, 名前の番号]
 }
@@ -15,14 +17,22 @@ export interface MotorwayJson {
 export class MotorwayIndex {
   readonly segName = new Map<number, string>();
   readonly segDest = new Map<number, string>();
+  readonly segRef = new Map<number, string>(); // 路線番号（E1A・C3;475 など OSM の ref のまま）
+  readonly segLanes = new Map<number, number>(); // 車線数
+  readonly segTurnLanes = new Map<number, string>(); // turn:lanes（左の車線から | で区切る）
+  readonly segDestRef = new Map<number, string>(); // destination:ref
   readonly junction = new Map<number, { name: string; ref: string }>();
   readonly tolls: { lon: number; lat: number; name: string }[];
 
   constructor(d: MotorwayJson) {
     const nm = (i: number) => (i >= 0 ? d.names[i] ?? '' : '');
-    for (const [s, a, b] of d.segs) {
+    for (const [s, a, b, r = -1, ln = 0, tl = -1, dr = -1] of d.segs) {
       if (a >= 0) this.segName.set(s, nm(a));
       if (b >= 0) this.segDest.set(s, nm(b));
+      if (r >= 0) this.segRef.set(s, nm(r));
+      if (ln > 0) this.segLanes.set(s, ln);
+      if (tl >= 0) this.segTurnLanes.set(s, nm(tl));
+      if (dr >= 0) this.segDestRef.set(s, nm(dr));
     }
     for (const [v, a, ref] of d.junctions) this.junction.set(v, { name: nm(a), ref });
     this.tolls = d.tolls.map(([x, y, a]) => ({ lon: x / 1e5, lat: y / 1e5, name: nm(a) }));
@@ -31,6 +41,26 @@ export class MotorwayIndex {
 
 /** 高速・有料道路の区間か（料金所のある有料道路も含む） */
 export const isHighwayEdge = (flags: number): boolean => (flags & (F_MOTORWAY | F_TOLL)) !== 0;
+
+/**
+ * 描く線（plan.coords）を、高速・有料道路の部分とそれ以外に分ける（地図で高速の部分の色を変える。2026-12-11）。
+ * 続く同じ種類の辺は 1 本にまとめ、つなぎ目の点は両方に入れる（線が途切れない）
+ */
+export function routeParts(g: Graph, plan: Plan): { hw: boolean; coords: [number, number][] }[] {
+  const { edges } = plan.result;
+  const out: { hw: boolean; coords: [number, number][] }[] = [];
+  const push = (hw: boolean, from: number, to: number) => {
+    if (to <= from) return;
+    const last = out[out.length - 1];
+    if (last && last.hw === hw) last.coords.push(...plan.coords.slice(from + 1, to + 1));
+    else out.push({ hw, coords: plan.coords.slice(from, to + 1) });
+  };
+  if (!edges.length || plan.nodeAt.length !== edges.length + 1) return [{ hw: false, coords: plan.coords }];
+  push(false, 0, plan.nodeAt[0]); // 出発地から最初の節点
+  for (let k = 0; k < edges.length; k++) push(isHighwayEdge(g.edgeFlags[edges[k]]), plan.nodeAt[k], plan.nodeAt[k + 1]);
+  push(false, plan.nodeAt[edges.length], plan.coords.length - 1); // 最後の節点から目的地
+  return out;
+}
 
 export interface MotorwayProfile {
   ranges: [number, number][]; // 高速・自動車専用道路（F_MOTORWAY）の上を走る範囲（経路の始めからの m）

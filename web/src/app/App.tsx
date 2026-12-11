@@ -15,7 +15,7 @@ import { addPoiLayers, addSignalLayer, signalsToGeoJSON, CAMERA_KIND, PARKING_KI
 import { cumulative, Guide, laneIndex, maneuvers, twoStepIndex, type GuideState, type LaneIndex, type Maneuver, type TwoStepIndex } from '../route/guide.ts';
 import { blockedEdges, segmentBits, type SegmentsJson } from '../route/restrict.ts';
 import { RoadMatcher, type Match } from '../alerts/roadmatch.ts';
-import { MotorwayIndex, motorwayProfile, type MotorwayJson } from '../route/motorway.ts';
+import { MotorwayIndex, motorwayProfile, type MotorwayJson, routeParts } from '../route/motorway.ts';
 import { SignalIndex, signalsAlong, type SignalsJson } from '../route/signals.ts';
 import { RouteService, type LonLat, type Plan } from '../route/service.ts';
 import { GuidePanel } from './GuidePanel.tsx';
@@ -29,6 +29,8 @@ import {
 } from './saved.ts';
 import { ShareSheet } from './ShareApp.tsx';
 import { AlertSign, ALERT_TEXT, LimitSign } from './Signs.tsx';
+import { HighwayBoard } from './HighwayBoard.tsx';
+import { highwayBoards, type Board } from '../route/board.ts';
 import { useGps, type Fix, type GpsState } from './useGps.ts';
 import { useWakeLock, type WakeState } from './useWakeLock.ts';
 import {
@@ -46,6 +48,14 @@ const EMPTY_FC = { type: 'FeatureCollection' as const, features: [] };
 const LONG_PRESS_MS = 600;
 const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
 const FOLLOW_ZOOM = 16;
+const ROUTE_HW_COLOR = '#00873c'; // ルート線の高速・有料道路の部分
+const LANDSCAPE = '(orientation: landscape) and (max-height: 500px)'; // app.css の横画面の指定と同じ条件
+/** 横画面で左の列が出ているときの、地図の左の余白（px）。縦画面・走行前は 0 */
+function hudLeft(): number {
+  if (!window.matchMedia(LANDSCAPE).matches) return 0;
+  const el = document.querySelector('.app.riding .hud');
+  return el ? Math.round(el.getBoundingClientRect().right) : 0;
+}
 // 模擬走行（室内での確かめ用）: ?sim=1 は一時停止へ近づく、?sim=2 は制限速度の区間を制限より速く走る、
 // ?sim=3 は経路に沿って走る（目的地が無ければ名古屋城）。&off=1 で最初の右左折を曲がらずに直進して探し直しを確かめる。
 // &free=1 で同じ道筋を案内なしで走る。?sim=4 は近くの一方通行を禁止の向きに走る（逆走の警告を確かめる）。
@@ -94,6 +104,8 @@ declare global {
       parking?: number;
       signals?: number;
       police?: number;
+      boards?: Board[];
+      followOff?: string[]; // 追従を切った理由（確かめ用。経路全体を見せた・地図を動かした）
       policeHits?: string[];
     };
   }
@@ -223,6 +235,9 @@ export function App({ data }: { data: DataChoice }) {
   const [cellTick, setCellTick] = useState(0);
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [started, setStarted] = useState(false);
+  // 「始める」を押した瞬間に立てる印。押す直前の画面の後始末（経路全体を見せる）が押した後に走って、
+  // 縮小したまま追従を切ることがあった（2026-12-11）ので、その処理はこの印も見る
+  const startedNow = useRef(false);
   const [follow, setFollow] = useState(true);
   const [orient, setOrient] = useState<Orient>('course');
   const [cls, setCls] = useState<VehicleClass>(loadClass);
@@ -230,6 +245,8 @@ export function App({ data }: { data: DataChoice }) {
   const [showCredit, setShowCredit] = useState(false);
   const [sharing, setSharing] = useState(false); // QR でアプリを教える板
   const [searching, setSearching] = useState(false);
+  // 出発前の板（走り始める）を開いているか。閉じると地図だけ見られる（2026-12-11）
+  const [startOpen, setStartOpen] = useState(true);
   const [dest, setDest] = useState<Dest | null>(null);
   const [vias, setVias] = useState<Dest[]>([]); // 経由地（この順に通る）
   const [place, setPlace] = useState<Dest | null>(null); // 選んだ地点の札（目的地にする・経由地に足す・保存する）
@@ -281,6 +298,7 @@ export function App({ data }: { data: DataChoice }) {
   const tsRef = useRef<TwoStepIndex | null>(null);
   const guideRef = useRef<Guide | null>(null);
   const [guideState, setGuideState] = useState<GuideState | null>(null);
+  const boardsRef = useRef<Board[]>([]); // 経路が通る高速の分かれ道の案内板（経路の順）
   const [rerouting, setRerouting] = useState(false);
   const [rerouteTick, setRerouteTick] = useState(0);
   const lastReroute = useRef(0);
@@ -327,7 +345,10 @@ export function App({ data }: { data: DataChoice }) {
         m.setMissingStyleImageResolver((id) => {
           if (!m.hasImage(id)) m.addImage(id, { width: 1, height: 1, data: new Uint8Array(4) });
         });
-        m.on('dragstart', () => setFollow(false));
+        m.on('dragstart', (ev) => {
+          window.__nv?.followOff?.push(`地図を動かした ${Math.round(performance.now())} ${ev.originalEvent ? ev.originalEvent.type : '操作でない'}`);
+          setFollow(false);
+        });
         m.on('zoomend', (ev) => {
           if (ev.originalEvent) zoomTarget.current = m.getZoom();
         });
@@ -392,7 +413,8 @@ export function App({ data }: { data: DataChoice }) {
             {
               id: 'route-line', type: 'line', source: 'route',
               layout: { 'line-join': 'round', 'line-cap': 'round' },
-              paint: { 'line-color': '#6a1b9a', 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4, 16, 10] },
+              // 高速・有料道路の部分は緑（案内板の緑）、ほかは紫
+              paint: { 'line-color': ['case', ['==', ['get', 'hw'], true], ROUTE_HW_COLOR, '#6a1b9a'], 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 4, 16, 10] },
             },
             firstSymbol,
           );
@@ -460,7 +482,7 @@ export function App({ data }: { data: DataChoice }) {
           setReady(true);
         });
         mapRef.current = m;
-        window.__nv = { ...window.__nv, map: m, store, spoken: spokenLog };
+        window.__nv = { ...window.__nv, map: m, store, spoken: spokenLog, followOff: [] };
       } catch (err) {
         setLoadError(err instanceof Error ? err.message : String(err));
       }
@@ -550,7 +572,8 @@ export function App({ data }: { data: DataChoice }) {
       bearing: courseUp ? fix.heading! : 0,
       zoom: zoomTarget.current ?? Math.max(map.getZoom(), 12),
       // 進行方向が上のときは、自分を画面の下寄りに置いて前方を広く見せる。
-      padding: { top: courseUp ? h * 0.35 : 0, bottom: 0, left: 0, right: 0 },
+      // 横画面の走行中は左の列（.hud）の幅だけ左を空け、自分を地図の見える部分の真ん中に置く
+      padding: { top: courseUp ? h * 0.35 : 0, bottom: 0, left: hudLeft(), right: 0 },
       duration: 800,
       essential: true,
     });
@@ -784,6 +807,7 @@ export function App({ data }: { data: DataChoice }) {
     setDest(d);
     setSearching(false);
     setPoiPick(null);
+    setStartOpen(true); // 目的地を決めたら経路と「走り始める」を見せる
   };
 
   // 案内を終える（走行は続け、警告は出し続ける）。1 回目はボタンが「もう一度押すと終了」に変わるだけ
@@ -1004,6 +1028,8 @@ export function App({ data }: { data: DataChoice }) {
     const items = maneuvers(svc.graph, plan, cls, cls === 'moped' ? (tsRef.current ?? undefined) : undefined, mwIndex.current, lanesRef.current);
     const sig = signalsRef.current && plan.detailed ? signalsAlong(plan.coords, cumulative(plan.coords), signalsRef.current) : null;
     const g = new Guide(plan, items, motorwayProfile(svc.graph, plan, CLASS_RULES[cls].mask, mwIndex.current), sig);
+    boardsRef.current = mwIndex.current ? highwayBoards(svc.graph, plan, mwIndex.current, CLASS_RULES[cls].mask) : [];
+    if (window.__nv) window.__nv.boards = boardsRef.current;
     if (!guideRef.current && announceGuide.current && dest) {
       announceGuide.current = false;
       const through = plan.vias?.length ? `経由地${plan.vias.length}か所を通って、` : '';
@@ -1076,7 +1102,14 @@ export function App({ data }: { data: DataChoice }) {
     const src = map.getSource('route') as import('maplibre-gl').GeoJSONSource | undefined;
     src?.setData(
       plan
-        ? { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: plan.coords } }
+        ? {
+            type: 'FeatureCollection',
+            features: (svcRef.current ? routeParts(svcRef.current.graph, plan) : [{ hw: false, coords: plan.coords }]).map((p) => ({
+              type: 'Feature' as const,
+              properties: { hw: p.hw },
+              geometry: { type: 'LineString' as const, coordinates: p.coords },
+            })),
+          }
         : EMPTY_FC,
     );
     const choosing = !started && !!plan && alts.length > 1;
@@ -1101,7 +1134,7 @@ export function App({ data }: { data: DataChoice }) {
       })),
     });
     const key = `${dest?.lon},${dest?.lat}/${alts.length}`;
-    if (plan && !started && fitted.current !== key) {
+    if (plan && !started && !startedNow.current && fitted.current !== key) {
       fitted.current = key;
       let [w, s, e, n] = [Infinity, Infinity, -Infinity, -Infinity];
       for (const q of alts.length ? alts : [plan]) {
@@ -1112,6 +1145,7 @@ export function App({ data }: { data: DataChoice }) {
           n = Math.max(n, y);
         }
       }
+      window.__nv?.followOff?.push(`経路全体を見せた ${Math.round(performance.now())}`);
       setFollow(false);
       // 開始の帯に隠れない所に収める（縦向きは帯が下、横向きは帯が左）
       const mr = map.getContainer().getBoundingClientRect();
@@ -1138,6 +1172,7 @@ export function App({ data }: { data: DataChoice }) {
   };
 
   const begin = async () => {
+    startedNow.current = true;
     setStarted(true);
     setFollow(true);
     unlockSpeech(
@@ -1147,6 +1182,7 @@ export function App({ data }: { data: DataChoice }) {
     );
     wake.enable();
     const map = mapRef.current;
+    map?.stop(); // 経路全体を見せる動き（fitBounds）が途中なら止める
     if (map && map.getZoom() < FOLLOW_ZOOM) {
       zoomTarget.current = FOLLOW_ZOOM;
       map.easeTo({ zoom: FOLLOW_ZOOM, duration: 500 });
@@ -1251,8 +1287,16 @@ export function App({ data }: { data: DataChoice }) {
   const over = evaluation ? announcer.current.isOver(evaluation, speed ?? null) : false;
   const top = evaluation?.alerts[0];
 
+  // 高速の分かれ道の案内板: 経路の上にいて、板の出し始め（2 km 手前か、そこへ続く高速に入った所）から 30 m 過ぎるまで
+  const board =
+    started && guideState && !guideState.offRoute
+      ? boardsRef.current.find((b) => guideState.along >= b.from && guideState.along <= b.at + 30)
+      : undefined;
+  // 次の曲がる地点がこの分かれ道（かその先）か。手前に別の案内（入口など）があれば、横画面はそちらを出す
+  const boardFirst = !!board && !!guideState && (!guideState.next || guideState.next.at >= board.at - 50);
+
   return (
-    <div className="app">
+    <div className={`app${board ? ' has-board' : ''}${started ? ' riding' : ''}${started && (board || top) ? ' has-notice' : ''}${started && board ? (boardFirst ? ' board-only' : ' board-later') : ''}`}>
       <div ref={box} className="map" />
 
       {!started && updater?.available && !updater.dismissed && (
@@ -1291,6 +1335,8 @@ export function App({ data }: { data: DataChoice }) {
           </div>
         )}
 
+      {/* 案内の部品の箱。縦画面は中身がそれぞれの位置に出る（箱は位置を持たない）。横画面は左の 1 列にまとめて、右を地図にする */}
+      <div className="hud">
       <div className="status" aria-live="polite" hidden={!started && !loadError && !alertError && gps.state.kind !== 'denied'}>
         <div className="speed-row" hidden={!started}>
           <div className={`speed${over ? ' over' : ''}`} aria-label="速さ">
@@ -1340,7 +1386,10 @@ export function App({ data }: { data: DataChoice }) {
         {alertError && <div className="pill bad">{alertError}</div>}
       </div>
 
-      {started && top && (
+      {started && (board || top) && (
+        <div className={`tr-stack${top ? ' with-alert' : ''}`}>
+          {board && guideState && <HighwayBoard board={board} dist={Math.max(0, board.at - guideState.along)} />}
+          {top && (
         <div className={`alert alert-${top.kind}`} role="alert">
           <div className="alert-sign">
             <AlertSign kind={top.kind} />
@@ -1350,11 +1399,14 @@ export function App({ data }: { data: DataChoice }) {
             {top.dist > 0 && <div className="alert-dist">あと {Math.max(5, Math.round(top.dist / 5) * 5)} m</div>}
           </div>
         </div>
+          )}
+        </div>
       )}
 
       {started && dest && guideState && (
         <GuidePanel state={guideState} rerouting={rerouting} cancelArmed={cancelArm} onCancel={cancelGuide} />
       )}
+      </div>
 
       {started && !dest && !searching && (
         <button
@@ -1399,8 +1451,16 @@ export function App({ data }: { data: DataChoice }) {
         )}
       </div>
 
-      {!started && (
+      {!started && !startOpen && (
+        <button type="button" className="btn start-open" onClick={() => setStartOpen(true)}>
+          {dest ? '経路・走り始める' : '目的地・走り始める'}
+        </button>
+      )}
+      {!started && startOpen && (
         <div className="start">
+          <button type="button" className="start-close" aria-label="閉じて地図だけ見る" onClick={() => setStartOpen(false)}>
+            ×
+          </button>
           <p className="caution">走行中は画面を操作しないでください。案内は目安です。実際の標識と交通規制に従ってください。</p>
           <ClassPicker value={cls} onPick={pickClass} />
           <div className="dest-row">

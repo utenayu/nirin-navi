@@ -36,8 +36,9 @@ NODE_TAGS = {
 WAYS = [
     (101, [1, 2, 3, 4], {'highway': 'residential'}),                 # 2 と 3 で分かれる・両方向
     (102, [5, 2, 6], {'highway': 'primary', 'oneway': 'yes'}),       # 一方通行
-    (103, [7, 8], {'highway': 'motorway', 'name': '東名高速道路'}),  # 高速（一方通行の扱い）
-    (104, [8, 9], {'highway': 'trunk', 'motorroad': 'yes', 'destination': '小牧;一宮'}),  # 自動車専用道路
+    (103, [7, 8], {'highway': 'motorway', 'name': '東名高速道路', 'ref': 'E1', 'lanes': '3',
+                   'turn:lanes': 'through|through|slight_right'}),  # 高速（一方通行の扱い）
+    (104, [8, 9], {'highway': 'trunk', 'motorroad': 'yes', 'destination': '小牧;一宮', 'destination:ref': 'E41'}),  # 自動車専用道路
     (105, [9, 10], {'highway': 'residential', 'moped': 'no'}),       # 原付一種だけ不可
     (106, [11, 12], {'highway': 'service', 'service': 'parking_aisle'}),  # 入れない
     (107, [13, 14], {'highway': 'track'}),                           # 入れない
@@ -214,11 +215,16 @@ class GraphTest(unittest.TestCase):
         mw = self.mw
         self.assertEqual(mw['source']['graph_core_sha256'], self.info['files']['core']['sha256_gz'])
         nm = mw['names']
-        segs = {s: (nm[a] if a >= 0 else None, nm[b] if b >= 0 else None) for s, a, b in mw['segs']}
+        segs = {s: (nm[a] if a >= 0 else None, nm[b] if b >= 0 else None) for s, a, b, *_ in mw['segs']}
         # 高速の名前・自動車専用道路の方面（; は ・ に）。一般道（residential など）は入れない
         self.assertEqual(segs, {self.seg_between(7, 8): ('東名高速道路', None), self.seg_between(8, 9): (None, '小牧・一宮')})
         # 道路網の節点のインターだけ（道の無いインターは数だけ）
         self.assertEqual([[j[0], nm[j[1]], j[2]] for j in mw['junctions']], [[self.node_of(7), 'テストIC', '5']])
+        # 案内板の値: 路線番号・車線数・車線ごとの行き先・行き先の路線番号（無ければ -1・0）
+        opt = {r[0]: (nm[r[3]] if r[3] >= 0 else None, r[4], nm[r[5]] if r[5] >= 0 else None, nm[r[6]] if r[6] >= 0 else None)
+               for r in mw['segs']}
+        self.assertEqual(opt, {self.seg_between(7, 8): ('E1', 3, 'through|through|slight_right', None),
+                               self.seg_between(8, 9): (None, 0, None, 'E41')})
         self.assertEqual([[t[0], t[1], nm[t[2]]] for t in mw['tolls']], [[13701000, 3501350, 'テスト料金所']])
 
     def test_excluded(self):
