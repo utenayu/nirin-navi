@@ -304,10 +304,25 @@ body,
   margin-right: 46px;
 }
 /* 閉じた後に板を開き直すボタン（走行中の「目的地を探す」と同じ場所） */
-.btn.start-open {
+/* 出発前の板を閉じている間の画面の下の段: 経路の選択のボタンと「経路・走り始める」（右は操作ボタンの列を空ける） */
+.route-bar {
   position: absolute;
   left: calc(env(safe-area-inset-left) + var(--gap));
+  right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
   bottom: calc(var(--credit-h) + env(safe-area-inset-bottom) + var(--gap));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  pointer-events: none;
+}
+.route-bar > * {
+  pointer-events: auto;
+}
+.route-bar .alt-list {
+  max-width: 520px;
+}
+.btn.start-open {
   min-height: 60px;
   font-size: 18px;
   padding: 6px 16px;

@@ -87,8 +87,8 @@ export function store(key: string, value: unknown, s: Storage = localStorage): b
   }
 }
 
-/** 経由地の i 番目を d だけ動かす（-1 で前へ）。範囲外なら同じ並び */
-export function moveVia(vias: Dest[], i: number, d: number): Dest[] {
+/** 並び（経由地・保存した場所）の i 番目を d だけ動かす（-1 で前へ）。範囲外なら同じ並び */
+export function moveVia<T>(vias: T[], i: number, d: number): T[] {
   const j = i + d;
   if (i < 0 || i >= vias.length || j < 0 || j >= vias.length) return vias;
   const out = vias.slice();

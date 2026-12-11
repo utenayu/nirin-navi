@@ -67,6 +67,7 @@ export function SearchSheet({
   onLoadRoute,
   onDeleteRoute,
   onDeletePlace,
+  onMovePlace,
 }: {
   base: string;
   near: { lon: number; lat: number } | null;
@@ -84,6 +85,7 @@ export function SearchSheet({
   onLoadRoute?: (r: SavedRoute) => void;
   onDeleteRoute?: (name: string) => void;
   onDeletePlace?: (d: Dest) => void;
+  onMovePlace?: (i: number, d: number) => void; // 保存した場所の並びを入れ替える（-1 で上へ）
 }) {
   const [naming, setNaming] = useState<string | null>(null); // ルートの名前を入れている間
   const [q, setQ] = useState('');
@@ -233,7 +235,7 @@ export function SearchSheet({
         <>
           <p className="list-title">保存した場所</p>
           <ul className="results saved-list" aria-label="保存した場所">
-            {places.map((d) => (
+            {places.map((d, i) => (
               <li key={`p:${d.label}:${d.lon}:${d.lat}`} className="saved-item">
                 <button type="button" className="result" onClick={() => onPick(d)}>
                   <span className="r-main">{d.label}</span>
@@ -241,6 +243,12 @@ export function SearchSheet({
                     保存した場所
                     {near ? `・${km(Math.hypot((d.lon - near.lon) * Math.cos((near.lat * Math.PI) / 180), d.lat - near.lat) * 111195)}` : ''}
                   </span>
+                </button>
+                <button type="button" className="mini" aria-label={`場所「${d.label}」を上へ`} disabled={i === 0} onClick={() => onMovePlace?.(i, -1)}>
+                  ↑
+                </button>
+                <button type="button" className="mini" aria-label={`場所「${d.label}」を下へ`} disabled={i === places.length - 1} onClick={() => onMovePlace?.(i, 1)}>
+                  ↓
                 </button>
                 <button type="button" className="mini" aria-label={`場所「${d.label}」を消す`} onClick={() => onDeletePlace?.(d)}>
                   ×

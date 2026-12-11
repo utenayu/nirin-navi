@@ -68,3 +68,15 @@ test('書き込みと読み込み: 壊れた中身は捨て、容量切れは fa
   assert.equal(loadRoutes(s)[0].vias[0].label, '名古屋城');
   assert.equal(store(PLACES_KEY, [A], fakeStorage(true)), false);
 });
+
+test('保存した場所の並びを入れ替え、保存して読み直しても同じ順', () => {
+  const s = fakeStorage();
+  const A = { lon: 136.8996, lat: 35.1848, label: '名古屋城' };
+  const B = { lon: 136.9087, lat: 35.1281, label: '熱田神宮' };
+  const C = { lon: 136.8053, lat: 34.8584, label: '中部国際空港' };
+  const moved = moveVia([A, B, C], 2, -1);
+  assert.deepEqual(moved.map((d) => d.label), ['名古屋城', '中部国際空港', '熱田神宮']);
+  assert.ok(store(PLACES_KEY, moved, s));
+  assert.deepEqual(loadPlaces(s).map((d) => d.label), ['名古屋城', '中部国際空港', '熱田神宮']);
+  assert.deepEqual(moveVia(moved, 2, 1).map((d) => d.label), ['名古屋城', '中部国際空港', '熱田神宮'], '最後より後ろへは動かない');
+});

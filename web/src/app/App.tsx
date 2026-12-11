@@ -9,6 +9,7 @@ import { AlertStore } from '../alerts/store.ts';
 import { cameraAlerts, evaluate, type Evaluation } from '../alerts/engine.ts';
 import { Announcer } from '../alerts/announcer.ts';
 import { say, setMuted, spokenLog, unlockSpeech } from '../alerts/speech.ts';
+import { compassHeading, onCompass, startCompass } from './compass.ts';
 import { simPathAlongOneway, simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, turnIndex, type TurnIndex, type VehicleClass } from '../route/astar.ts';
 import { addPoiLayers, addSignalLayer, signalsToGeoJSON, CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
@@ -47,6 +48,7 @@ const APP_BASE = new URL('.', location.href).href;
 const EMPTY_FC = { type: 'FeatureCollection' as const, features: [] };
 const LONG_PRESS_MS = 600;
 const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
+const ME_MOVING_KMH = 5; // これより速ければ動いている（印の向きは GPS）。止まっていれば端末の方位
 const FOLLOW_ZOOM = 16;
 const ROUTE_HW_COLOR = '#00873c'; // ルート線の高速・有料道路の部分
 const LANDSCAPE = '(orientation: landscape) and (max-height: 500px)'; // app.css の横画面の指定と同じ条件
@@ -598,6 +600,19 @@ export function App({ data }: { data: DataChoice }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 最初の位置のときだけ
   }, [fix]);
 
+  // 止まっている間は、端末の方位が変わるたびに印だけ回す（画面全体は描き直さない）
+  const movingRef = useRef(false);
+  useEffect(
+    () =>
+      onCompass((h) => {
+        const m = markerRef.current;
+        if (!m || movingRef.current || SIM) return;
+        m.setRotation(h);
+        m.getElement().classList.remove('no-heading');
+      }),
+    [],
+  );
+
   // 自分の位置の印と、追従。
   useEffect(() => {
     const map = mapRef.current;
@@ -612,8 +627,12 @@ export function App({ data }: { data: DataChoice }) {
     }
     const marker: Marker = markerRef.current;
     marker.setLngLat([fix.lon, fix.lat]);
-    marker.setRotation(fix.heading ?? 0);
-    marker.getElement().classList.toggle('no-heading', fix.heading === null);
+    // 印の向き: 動いている間は GPS の向き、止まっている間・動き出す前は端末の方位（読めれば）
+    const moving = fix.speedKmh !== null && fix.speedKmh >= ME_MOVING_KMH;
+    movingRef.current = moving;
+    const shown = !moving && !SIM && compassHeading() !== null ? compassHeading() : fix.heading;
+    marker.setRotation(shown ?? 0);
+    marker.getElement().classList.toggle('no-heading', shown === null);
     if (!follow) return;
     const courseUp = orient === 'course' && fix.heading !== null;
     map.easeTo({
@@ -856,7 +875,7 @@ export function App({ data }: { data: DataChoice }) {
     setDest(d);
     setSearching(false);
     setPoiPick(null);
-    setStartOpen(true); // 目的地を決めたら経路と「走り始める」を見せる
+    setStartOpen(false); // 目的地を決めたら板を閉じて地図で経路を見せる（経路の選択と「経路・走り始める」は画面の下。2026-12-11 ユーザー指示）
   };
 
   // 案内を終える（走行は続け、警告は出し続ける）。1 回目はボタンが「もう一度押すと終了」に変わるだけ
@@ -1212,6 +1231,9 @@ export function App({ data }: { data: DataChoice }) {
         if (st.width < mr.width * 0.7) pad.left = Math.max(pad.left, st.right - mr.left + 20);
         else pad.bottom = Math.max(pad.bottom, mr.bottom - st.top + 20);
       }
+      // 板を閉じているときは、画面の下の経路の選択の段に隠れない所に収める
+      const bar = document.querySelector('.route-bar')?.getBoundingClientRect();
+      if (bar && bar.height > 0) pad.bottom = Math.max(pad.bottom, mr.bottom - bar.top + 20);
       // 余白が大きすぎると収められないので、地図の大きさの 8 割までに抑える
       if (pad.left + pad.right > mr.width * 0.8) pad.left = Math.max(10, mr.width * 0.8 - pad.right);
       if (pad.top + pad.bottom > mr.height * 0.8) pad.bottom = Math.max(10, mr.height * 0.8 - pad.top);
@@ -1222,6 +1244,25 @@ export function App({ data }: { data: DataChoice }) {
   pickAlt.current = (i: number) => {
     if (!started && alts[i]) setPlan(alts[i]);
   };
+  // 経路の選択のボタン（出発前の板の中と、板を閉じたときの画面の下で使う）
+  const renderAlts = () =>
+    plan && alts.length > 1 ? (
+      <div className="alt-list" role="radiogroup" aria-label="経路の選択">
+        {alts.map((a, i) => {
+          const on = a.result === plan.result;
+          const diff = Math.round((a.seconds - alts[0].seconds) / 60);
+          return (
+            <button key={i} type="button" role="radio" aria-checked={on} className={`alt-btn${on ? ' on' : ''}`} onClick={() => pickAlt.current(i)}>
+              <span className="alt-time">{formatDuration(a.seconds)}</span>
+              <span className="alt-sub">
+                {formatDistance(a.meters)}
+                <span className="alt-note">{i === 0 ? '・おすすめ' : diff > 0 ? `・+${diff}分` : ''}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    ) : null;
 
   const changePrefs = (p: RoutePrefs) => {
     setPrefs(p);
@@ -1229,6 +1270,7 @@ export function App({ data }: { data: DataChoice }) {
   };
 
   const begin = async () => {
+    startCompass();
     startedNow.current = true;
     setStarted(true);
     setFollow(true);
@@ -1524,16 +1566,34 @@ export function App({ data }: { data: DataChoice }) {
           )}
         </button>
         {!follow && fix && (
-          <button type="button" className="btn accent small-text" onClick={() => setFollow(true)}>
+          <button
+            type="button"
+            className="btn accent small-text"
+            onClick={() => {
+              startCompass();
+              setFollow(true);
+            }}
+          >
             現在地へ
           </button>
         )}
       </div>
 
       {!started && !startOpen && (
-        <button type="button" className="btn start-open" onClick={() => setStartOpen(true)}>
-          {dest ? '経路・走り始める' : '目的地・走り始める'}
-        </button>
+        // 板を閉じている間: 経路の選択のボタン（経路が 2 つ以上のとき）と、板を開くボタンを画面の下に出す（地図を見ながら選べる）
+        <div className="route-bar">
+          {dest && renderAlts()}
+          <button
+            type="button"
+            className="btn start-open"
+            onClick={() => {
+              startCompass();
+              setStartOpen(true);
+            }}
+          >
+            {dest ? '経路・走り始める' : '目的地・走り始める'}
+          </button>
+        </div>
       )}
       {!started && startOpen && (
         <div className="start">
@@ -1549,6 +1609,7 @@ export function App({ data }: { data: DataChoice }) {
               onClick={() => {
                 // 道路網（約 16 MB）を探している間に読み始める
                 getRouter().catch(() => {});
+                startCompass();
                 setSearching(true);
               }}
               disabled={!ready}
@@ -1572,23 +1633,7 @@ export function App({ data }: { data: DataChoice }) {
             </button>
           </div>
           <div className="go-row">
-          {plan && alts.length > 1 && (
-            <div className="alt-list" role="radiogroup" aria-label="経路の選択">
-              {alts.map((a, i) => {
-                const on = a.result === plan.result;
-                const diff = Math.round((a.seconds - alts[0].seconds) / 60);
-                return (
-                  <button key={i} type="button" role="radio" aria-checked={on} className={`alt-btn${on ? ' on' : ''}`} onClick={() => pickAlt.current(i)}>
-                    <span className="alt-time">{formatDuration(a.seconds)}</span>
-                    <span className="alt-sub">
-                      {formatDistance(a.meters)}
-                      <span className="alt-note">{i === 0 ? '・おすすめ' : diff > 0 ? `・+${diff}分` : ''}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          {renderAlts()}
           <button type="button" className="btn big accent" onClick={() => void begin()} disabled={!ready || (SIM === '3' && !plan)}>
             {!ready ? '地図を読み込み中…' : SIM === '3' && !plan ? '経路を探しています…' : SIM ? '模擬走行を始める' : '走り始める'}
           </button>
@@ -1621,6 +1666,7 @@ export function App({ data }: { data: DataChoice }) {
           onLoadRoute={loadRoute}
           onDeleteRoute={deleteRoute}
           onDeletePlace={unsavePlace}
+          onMovePlace={(i, d) => keep(PLACES_KEY, moveVia(places, i, d), setPlaces)}
         />
       )}
 
