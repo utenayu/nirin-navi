@@ -2,6 +2,10 @@
 [hidden] {
   display: none !important;
 }
+/* 言葉のまとまり（「東名高速道路」「豊田方面」など）の途中で折り返さない。折り返すのはまとまりの間だけ */
+.nw {
+  white-space: nowrap;
+}
 
 :root {
   --ink: #000;
@@ -55,16 +59,120 @@ body,
   box-sizing: border-box;
 }
 
-.status {
+/* 走行中の表示の格子。上の帯（小さなお知らせ）・速さ・警告・案内のまとまりを別々の区画に置き、重ならないようにする。
+   縦画面: 上の帯 / 速さ（左）と警告（右） / 地図 / 案内のまとまり（右は操作ボタンの列を空ける） */
+.hud {
   position: absolute;
   top: calc(env(safe-area-inset-top) + var(--gap));
   left: calc(env(safe-area-inset-left) + var(--gap));
+  right: calc(env(safe-area-inset-right) + var(--gap));
+  bottom: calc(var(--credit-h) + env(safe-area-inset-bottom) + var(--gap));
+  display: grid;
+  grid-template-columns: auto 1fr auto calc(var(--btn-size) + var(--gap));
+  grid-template-rows: auto auto auto 1fr auto;
+  grid-template-areas:
+    'bar bar bar bar'
+    'speed alert alert alert'
+    'speed board board board'
+    '. . . .'
+    'stack stack stack .';
+  row-gap: 6px;
+  column-gap: 8px;
+  pointer-events: none;
+}
+.hud > * {
+  pointer-events: auto;
+  min-width: 0;
+}
+/* 上の帯: GPS・取締り・区分・目的地・注意を小さな札で 1〜2 行に並べる */
+.topbar {
+  grid-area: bar;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+.topbar .pill {
+  font-size: 13px;
+  padding: 2px 8px;
+  border-radius: 8px;
+}
+/* 取締りの札の後で改行する（札の幅は中身のまま） */
+.topbar-break {
+  flex-basis: 100%;
+  height: 0;
+}
+.topbar .pill-btn {
+  pointer-events: auto;
+  min-height: 30px;
+}
+.hud .speed-row {
+  grid-area: speed;
+  align-self: start;
+  justify-self: start;
+}
+/* 警告は速さの右に残った幅に収める（幅が足りなければ字を折り返す。速さ・制限速度の標識に重ならない） */
+.hud .alert {
+  grid-area: alert;
+  justify-self: end;
+  align-self: start;
+  width: auto;
+  max-width: min(100%, 230px);
+}
+/* 走行中のスピーカー（音声案内の入り切り）と設定のボタン。拡大・縮小と同じ右下の列の上に固定（縦横とも） */
+.top-controls {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  gap: var(--gap);
+}
+.top-controls .btn[aria-pressed='false'] {
+  background: #555;
+}
+/* 縦の低い画面（iPhone SE など）は右の操作ボタンを 56 に（6 つ並べても右上の緑の板・警告に届かない） */
+@media (orientation: portrait) and (max-height: 760px) {
+  .controls,
+  .top-controls {
+    --btn-size: 56px;
+    --gap: 6px;
+  }
+  .controls .btn,
+  .top-controls .btn {
+    font-size: 30px;
+  }
+  .controls .btn.small-text,
+  .top-controls .btn.small-text {
+    font-size: 11px;
+    padding: 2px 0;
+  }
+  .hud {
+    grid-template-columns: auto 1fr auto calc(56px + 6px);
+  }
+}
+/* 緑の分岐の板。縦画面は上の右寄せ（一時停止の板と同じく上に出す。幅は中身に合わせて最大 320 px）、
+   横画面は左の列の青の案内の上 */
+.hud > .hboard {
+  grid-area: board;
+  align-self: start;
+  justify-self: end;
+  width: max-content;
+  max-width: min(100%, 320px);
+}
+/* 案内のまとまり: 青の案内（案内が無い走行中は「目的地を探す」） */
+.guide-stack {
+  grid-area: stack;
+  align-self: end;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   gap: 6px;
-  max-width: 45%;
-  pointer-events: none;
+  max-width: 460px;
+}
+.guide-stack > * {
+  flex-shrink: 0;
+}
+.guide-stack .btn.ride-dest {
+  align-self: flex-start;
 }
 
 .speed {
@@ -78,7 +186,7 @@ body,
   gap: 6px;
 }
 .speed .num {
-  font-size: 44px;
+  font-size: 38px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
   min-width: 2ch;
@@ -239,11 +347,16 @@ body,
 }
 
 /* ---- 段階 2: 制限速度・警告・区分・出典 ---- */
+/* 速さの下に制限速度の標識 */
 .speed-row {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
+  align-items: center;
+  gap: 4px;
+}
+.speed-row .limit svg {
+  width: 60px;
+  height: 60px;
 }
 .speed.over {
   background: var(--bad);
@@ -260,27 +373,6 @@ body,
   min-height: 40px;
 }
 
-/* 警告（右上に大きく） */
-/* 右上に縦に並べる: 高速の分岐の案内板と警告の板（左上の速さの表示と重ならない幅） */
-.tr-stack {
-  position: absolute;
-  top: calc(env(safe-area-inset-top) + var(--gap));
-  right: calc(env(safe-area-inset-right) + var(--gap));
-  width: min(calc(100% - 176px), 330px);
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: var(--gap);
-  pointer-events: none;
-}
-.tr-stack .alert {
-  position: static;
-  width: min(48vw, 250px);
-}
-/* 緑の板が出ている間は、左の列（速さ・取締りの札）を板の左端の手前までにする */
-.app.has-board .status {
-  max-width: min(45%, calc(100% - min(calc(100% - 176px), 330px) - 3 * var(--gap)));
-}
 /* 高速の分岐の案内板（実物の案内標識の緑） */
 .hboard {
   width: 100%;
@@ -289,10 +381,10 @@ body,
   color: #fff;
   border: 3px solid #fff;
   border-radius: 12px;
-  padding: 6px 8px;
+  padding: 4px 6px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.5);
 }
 .hb-head {
@@ -300,8 +392,8 @@ body,
   align-items: center;
   gap: 6px;
   font-weight: 800;
-  font-size: 15px;
-  padding-bottom: 3px;
+  font-size: 14px;
+  padding-bottom: 2px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.5);
 }
 .hb-num {
@@ -324,7 +416,7 @@ body,
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px;
+  padding: 1px 2px;
   border-radius: 8px;
   opacity: 0.5;
 }
@@ -344,7 +436,7 @@ body,
   flex-wrap: wrap;
   align-items: center;
   gap: 3px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 700;
 }
 .hb-ref,
@@ -356,7 +448,7 @@ body,
   font-weight: 800;
 }
 .hb-dests {
-  font-size: 19px;
+  font-size: 16px;
   font-weight: 800;
   line-height: 1.2;
   overflow-wrap: anywhere;
@@ -387,19 +479,16 @@ body,
   font-size: 11px;
 }
 .alert {
-  position: absolute;
-  top: calc(env(safe-area-inset-top) + var(--gap));
-  right: calc(env(safe-area-inset-right) + var(--gap));
-  width: min(48%, 250px);
+  width: min(52vw, 230px);
   box-sizing: border-box;
   background: #fff;
   border: 4px solid #000;
   border-radius: 16px;
-  padding: 8px;
+  padding: 6px 8px;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.5);
   pointer-events: none;
 }
@@ -416,20 +505,24 @@ body,
   }
 }
 .alert-sign svg {
-  width: 104px;
-  height: 104px;
+  width: 60px;
+  height: 60px;
   display: block;
 }
+.alert-sign {
+  flex: none;
+}
 .alert-text {
-  text-align: center;
+  text-align: left;
+  min-width: 0;
 }
 .alert-label {
-  font-size: 20px;
+  font-size: 16px;
   font-weight: 800;
   line-height: 1.25;
 }
 .alert-dist {
-  font-size: 24px;
+  font-size: 18px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
@@ -649,11 +742,6 @@ body,
 
 /* 走行中の案内（縦向きは左下。右はボタンの列） */
 .guide {
-  position: absolute;
-  left: calc(env(safe-area-inset-left) + var(--gap));
-  right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
-  bottom: calc(var(--credit-h) + env(safe-area-inset-bottom) + var(--gap));
-  max-width: 420px;
   box-sizing: border-box;
   display: flex;
   align-items: center;
@@ -669,10 +757,10 @@ body,
   flex: none;
   line-height: 0;
 }
-/* 矢印は 44 px（地図を隠さないように小さく。横画面は下で別に決める） */
+/* 矢印は 56 px（札の高さに収まる大きさ。横画面は下で別に決める） */
 .guide-arrow svg {
-  width: 44px;
-  height: 44px;
+  width: 56px;
+  height: 56px;
 }
 .guide-text {
   min-width: 0;
@@ -766,9 +854,6 @@ body,
 
 /* 案内していない走行中に目的地を探すボタン（案内の札と同じ場所） */
 .btn.ride-dest {
-  position: absolute;
-  left: calc(env(safe-area-inset-left) + var(--gap));
-  bottom: calc(var(--credit-h) + env(safe-area-inset-bottom) + var(--gap));
   min-height: 60px;
   font-size: 18px;
   padding: 6px 16px;
@@ -823,22 +908,23 @@ body,
 .police-badge {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   max-width: 100%;
-  padding: 6px 10px;
-  border: 3px solid #fff;
-  border-radius: 12px;
+  box-sizing: border-box;
+  padding: 2px 8px;
+  border: 2px solid #fff;
+  border-radius: 8px;
   background: #e8590c;
   color: #fff;
-  font-size: 15px;
+  font-size: 12px;
   font-weight: 800;
   line-height: 1.25;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
 }
 .police-badge svg {
   flex: none;
-  width: 26px;
-  height: 26px;
+  width: 18px;
+  height: 18px;
 }
 .police-badge.kahan {
   background: #d0021b;
@@ -846,20 +932,21 @@ body,
 /* 札の 2 行: 1 行目は何の知らせか・路線名、2 行目は制限速度と時間帯 */
 .police-text {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  column-gap: 6px;
   min-width: 0;
 }
 .police-title {
   font-weight: 700;
 }
 .police-sub {
-  font-size: 14px;
+  font-size: 12px;
 }
 /* 高速・有料道路の入口・出口・JCT（高速道路の標識の緑） */
 .guide-hw {
   display: inline-flex;
   flex-wrap: wrap;
-  gap: 2px 10px;
+  gap: 1px 4px;
   align-items: baseline;
   margin-top: 1px;
   padding: 1px 6px;
@@ -980,14 +1067,6 @@ body,
     --btn-size: 64px;
     --gap: 8px;
   }
-  /* 右上の板の列は、右のボタンの列の左に置く */
-  .tr-stack {
-    right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
-    width: min(46%, 330px);
-  }
-  .app.has-board .status {
-    max-width: min(45%, calc(54% - var(--btn-size) - 4 * var(--gap)));
-  }
   .btn {
     font-size: 30px;
   }
@@ -1022,29 +1101,76 @@ body,
     min-height: 60px;
     font-size: 26px;
   }
-  /* 警告は右のボタンの列の左に置く */
-  .alert {
-    right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
-    width: min(38%, 240px);
+  /* 横画面: 速さと制限速度（左上に寄せる）とそのすぐ右に上の帯 / 緑の板（左）と警告（右上） / 青の案内（左下） /
+     右は操作ボタンの縦一列（スピーカー・設定・＋・－・向き・現在地へ。6 つが高さに収まる大きさ） */
+  .controls,
+  .top-controls {
+    --gap: 6px;
+    --btn-size: clamp(40px, calc((100vh - var(--credit-h) - 44px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 6), 64px);
+    --btn-size: clamp(40px, calc((100dvh - var(--credit-h) - 44px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) / 6), 64px);
   }
-  .alert-sign svg {
-    width: 84px;
-    height: 84px;
+  /* 列は画面の上端から下端まで。6 つが入りきらなければボタンの高さを縮めて必ず収める（空いた所は地図を動かせる） */
+  .controls {
+    top: calc(env(safe-area-inset-top) + var(--gap));
+    justify-content: flex-end;
+    pointer-events: none;
   }
-  /* 案内は右のボタンの列の左・下（左は速さの列） */
-  .guide {
-    left: auto;
-    width: min(42%, 300px);
-    padding: 4px 10px 4px 6px;
+  .controls > *,
+  .top-controls > * {
+    pointer-events: auto;
   }
-  .guide-arrow svg {
+  .top-controls {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+  .controls .btn {
+    flex: 0 1 var(--btn-size);
+    min-height: 0;
+    font-size: 24px;
+  }
+  .controls .btn.small-text {
+    font-size: 10px;
+    padding: 2px 0;
+  }
+  .top-controls svg {
+    width: 32px;
+    height: 32px;
+  }
+  .hud {
+    grid-template-columns: auto minmax(0, 1fr) auto 64px;
+    grid-template-rows: auto auto 1fr;
+    grid-template-areas:
+      'speed bar bar .'
+      'board board alert .'
+      'stack stack . .';
+    row-gap: 4px;
+  }
+  .hud > .hboard,
+  .hud .guide-stack {
+    justify-self: start;
+    width: min(44vw, 340px);
+    max-width: none;
+  }
+  .topbar {
+    align-self: start;
+  }
+  .speed-row .limit svg {
     width: 52px;
     height: 52px;
   }
+  .alert-sign svg {
+    width: 52px;
+    height: 52px;
+  }
+  .guide-arrow svg {
+    width: 48px;
+    height: 48px;
+  }
   .btn.ride-dest {
-    left: auto;
-    right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
     min-height: 52px;
+  }
+  .hb-dests {
+    font-size: 15px;
   }
   /* 経路の候補があると帯が縦いっぱいになっていたので、候補と「走り始める」を 1 行に並べ、中身を詰める */
   .start {
@@ -1091,88 +1217,7 @@ body,
   .guide-main {
     font-size: 22px;
   }
-  /* 走行中は案内の部品を左の 1 列にまとめ、右（操作ボタンの列まで）を地図にする */
-  .app.riding .hud {
-    position: absolute;
-    top: calc(env(safe-area-inset-top) + var(--gap));
-    left: calc(env(safe-area-inset-left) + var(--gap));
-    bottom: calc(var(--credit-h) + env(safe-area-inset-bottom) + var(--gap));
-    width: min(40%, 320px);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    pointer-events: none;
-  }
-  /* 中身は縮ませずに上から積む（縮むと中身がはみ出して下の板に重なった） */
-  .app.riding .hud > * {
-    pointer-events: auto;
-    flex-shrink: 0;
-  }
-  .app.riding .status {
-    position: static;
-    max-width: none;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    pointer-events: none;
-  }
-  .app.riding .speed-row {
-    flex-direction: row;
-    align-items: center;
-  }
-  .app.riding .speed-row .limit svg {
-    width: 56px;
-    height: 56px;
-  }
-  .app.riding .speed .num {
-    font-size: 32px;
-  }
-  /* 目的地の名前は案内の札に残りの距離が出るので出さない。お知らせ（警告・分岐の板）が出ている間は取締りの札も出さない */
-  .app.riding .route-pill,
-  .app.riding.has-notice .police-badge {
-    display: none;
-  }
-  .app.riding .police-badge {
-    flex-basis: 100%;
-    box-sizing: border-box;
-    padding: 4px 8px;
-    font-size: 13px;
-  }
-  .app.riding .tr-stack {
-    position: static;
-    width: auto;
-    align-items: stretch;
-  }
-  /* 一時停止などの警告は右上（操作ボタンの列の左・地図の上）に出す。左の列の板と重ならない */
-  .app.riding .tr-stack .alert {
-    position: fixed;
-    top: calc(env(safe-area-inset-top) + var(--gap));
-    right: calc(env(safe-area-inset-right) + var(--btn-size) + 2 * var(--gap));
-    left: auto;
-    width: min(32%, 240px);
-  }
-  /* 高さが足りないので、分岐の板が出ている間（警告が無いとき）は青の案内の代わりに板を出す */
-  .app.riding.board-only .guide {
-    display: none;
-  }
-  .app.riding.board-only .tr-stack {
-    margin-top: auto;
-  }
-  /* 手前に別の案内（入口など）があるうちは、板でなく青の案内を出す */
-  .app.riding.board-later .hboard {
-    display: none;
-  }
-  .app.riding .guide {
-    position: static;
-    width: auto;
-    max-width: none;
-    margin-top: auto;
-  }
-  .app.riding .btn.ride-dest {
-    left: calc(env(safe-area-inset-left) + var(--gap));
-    right: auto;
-  }
+
 }
 
 /* 経由地（2026-12-11）: 地図の番号つきの印・今のルートの並び・保存の一覧・選んだ地点の札 */

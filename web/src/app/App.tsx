@@ -8,7 +8,7 @@ import { makeStyle } from '../map/style.ts';
 import { AlertStore } from '../alerts/store.ts';
 import { cameraAlerts, evaluate, type Evaluation } from '../alerts/engine.ts';
 import { Announcer } from '../alerts/announcer.ts';
-import { say, spokenLog, unlockSpeech } from '../alerts/speech.ts';
+import { say, setMuted, spokenLog, unlockSpeech } from '../alerts/speech.ts';
 import { simPathAlongOneway, simPathAlongRoute, simPathAlongSpeed, simPathToStop } from '../alerts/sim.ts';
 import { CLASS_RULES, turnIndex, type TurnIndex, type VehicleClass } from '../route/astar.ts';
 import { addPoiLayers, addSignalLayer, signalsToGeoJSON, CAMERA_KIND, PARKING_KIND, POI_KIND_NAME, poisToGeoJSON, POI_LAYERS, setPoiVisible, type PoisJson } from '../map/pois.ts';
@@ -50,11 +50,38 @@ const START: [number, number] = [136.8815, 35.1709]; // 名古屋駅
 const FOLLOW_ZOOM = 16;
 const ROUTE_HW_COLOR = '#00873c'; // ルート線の高速・有料道路の部分
 const LANDSCAPE = '(orientation: landscape) and (max-height: 500px)'; // app.css の横画面の指定と同じ条件
-/** 横画面で左の列が出ているときの、地図の左の余白（px）。縦画面・走行前は 0 */
-function hudLeft(): number {
-  if (!window.matchMedia(LANDSCAPE).matches) return 0;
-  const el = document.querySelector('.app.riding .hud');
-  return el ? Math.round(el.getBoundingClientRect().right) : 0;
+/**
+ * 追従のときの地図の余白（px）。走行中の表示の部品を除いた、地図の見える部分の真ん中（進行方向が上なら下寄り）に自分を置く。
+ * 縦画面: 上は上の帯・速さ・警告の下端、下は案内のまとまりの上端。横画面: 左は案内のまとまり・速さの右端、上は上の帯の下端
+ */
+function mapPadding(box: HTMLElement, courseUp: boolean): { top: number; bottom: number; left: number; right: number } {
+  const r = box.getBoundingClientRect();
+  const rect = (sel: string) => {
+    const el = document.querySelector(`.hud.riding ${sel}`);
+    if (!el || el.closest('[hidden]')) return null;
+    const b = el.getBoundingClientRect();
+    return b.width && b.height ? b : null;
+  };
+  const pad = { top: 0, bottom: 0, left: 0, right: 0 };
+  const bar = rect('.topbar');
+  const speed = rect('.speed-row');
+  const alert = rect('.alert');
+  const stack = rect('.guide-stack');
+  const board = rect('.hboard');
+  if (window.matchMedia(LANDSCAPE).matches) {
+    pad.top = bar ? bar.bottom - r.top : 0;
+    pad.left = Math.max(0, ...[stack, speed, board].map((b) => (b ? b.right - r.left : 0)));
+  } else {
+    pad.top = Math.max(0, ...[bar, speed, alert, board].map((b) => (b ? b.bottom - r.top : 0)));
+    pad.bottom = stack ? r.bottom - stack.top : 0;
+  }
+  // 進行方向が上なら、見える部分の下寄り（上から 7 割）に置いて前方を広く見せる
+  const free = r.height - pad.top - pad.bottom;
+  if (courseUp && free > 0) pad.top += free * 0.4;
+  // 余白が大きすぎると地図が動けないので、見える部分を 80 px は残す
+  if (pad.top + pad.bottom > r.height - 80) pad.top = Math.max(0, r.height - 80 - pad.bottom);
+  if (pad.left > r.width - 80) pad.left = Math.max(0, r.width - 80);
+  return pad;
 }
 // 模擬走行（室内での確かめ用）: ?sim=1 は一時停止へ近づく、?sim=2 は制限速度の区間を制限より速く走る、
 // ?sim=3 は経路に沿って走る（目的地が無ければ名古屋城）。&off=1 で最初の右左折を曲がらずに直進して探し直しを確かめる。
@@ -69,6 +96,7 @@ const SIM_DEST = { lon: 136.89925, lat: 35.18405, label: '名古屋城' };
 const REROUTE_MS = 8000; // 探し直しの間をこれだけ空ける
 const CLASS_KEY = 'nirin-navi:class';
 const POLICE_KEY = 'go2:police'; // 取締りの重点路線・可搬式オービスの予定を知らせるか（'0' で知らせない）
+const VOICE_KEY = 'go2:voice'; // 音声案内を出すか（'0' で切る。画面のスピーカーのボタン）
 const POI_KEY = 'go2:pois'; // コンビニ・ガソリンスタンド・バイク駐車場・速度取締機・信号機の印を出すか（'0' で出さない。走行中の速度取締機の知らせは出す）
 const OPEN_ZOOM = 15; // 開いて現在地が取れたときの拡大率
 const CLASSES: VehicleClass[] = ['moped', 'small', 'moto'];
@@ -112,6 +140,23 @@ declare global {
 }
 
 /** バイト数を MB（10^6 バイト）で */
+/** スピーカーの絵（切っているときは斜線） */
+function SpeakerIcon({ on }: { on: boolean }) {
+  return (
+    <svg viewBox="0 0 48 48" width="40" height="40" aria-hidden="true">
+      <path d="M6 18 H15 L26 9 V39 L15 30 H6 Z" fill="currentColor" />
+      {on ? (
+        <g fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round">
+          <path d="M32 18 Q36 24 32 30" />
+          <path d="M37 12 Q45 24 37 36" />
+        </g>
+      ) : (
+        <path d="M32 16 L44 32 M44 16 L32 32" stroke="currentColor" strokeWidth="4.5" strokeLinecap="round" />
+      )}
+    </svg>
+  );
+}
+
 function mb(bytes: number): string {
   return (bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0) + ' MB';
 }
@@ -227,6 +272,11 @@ export function App({ data }: { data: DataChoice }) {
   const [policeOn, setPoliceOn] = useState(() => localStorage.getItem(POLICE_KEY) !== '0');
   const policeOnRef = useRef(policeOn);
   policeOnRef.current = policeOn;
+  // 音声案内の入り切り（画面のスピーカーのボタン。端末に覚える）
+  const [voiceOn, setVoiceOn] = useState(() => localStorage.getItem(VOICE_KEY) !== '0');
+  useEffect(() => {
+    setMuted(!voiceOn);
+  }, [voiceOn]);
   const [policeHits, setPoliceHits] = useState<PoliceHit[]>([]);
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -566,14 +616,13 @@ export function App({ data }: { data: DataChoice }) {
     marker.getElement().classList.toggle('no-heading', fix.heading === null);
     if (!follow) return;
     const courseUp = orient === 'course' && fix.heading !== null;
-    const h = map.getContainer().clientHeight;
     map.easeTo({
       center: [fix.lon, fix.lat],
       bearing: courseUp ? fix.heading! : 0,
       zoom: zoomTarget.current ?? Math.max(map.getZoom(), 12),
       // 進行方向が上のときは、自分を画面の下寄りに置いて前方を広く見せる。
-      // 横画面の走行中は左の列（.hud）の幅だけ左を空け、自分を地図の見える部分の真ん中に置く
-      padding: { top: courseUp ? h * 0.35 : 0, bottom: 0, left: hudLeft(), right: 0 },
+      // 表示の部品（上の帯・速さ・警告・案内のまとまり）を除いた、地図の見える部分に自分を置く
+      padding: mapPadding(map.getContainer(), courseUp),
       duration: 800,
       essential: true,
     });
@@ -835,6 +884,14 @@ export function App({ data }: { data: DataChoice }) {
     setPoliceOn(on);
     localStorage.setItem(POLICE_KEY, on ? '1' : '0');
     if (mapRef.current) setPoliceVisible(mapRef.current, on);
+  };
+
+  const toggleVoice = (on: boolean) => {
+    setVoiceOn(on);
+    localStorage.setItem(VOICE_KEY, on ? '1' : '0');
+    setMuted(!on);
+    // iPhone は押した操作の中で話すと、その後も話せる。入れたことを声でも知らせる
+    if (on) say('音声案内をオンにします', true);
   };
 
   const togglePois = (on: boolean) => {
@@ -1292,11 +1349,9 @@ export function App({ data }: { data: DataChoice }) {
     started && guideState && !guideState.offRoute
       ? boardsRef.current.find((b) => guideState.along >= b.from && guideState.along <= b.at + 30)
       : undefined;
-  // 次の曲がる地点がこの分かれ道（かその先）か。手前に別の案内（入口など）があれば、横画面はそちらを出す
-  const boardFirst = !!board && !!guideState && (!guideState.next || guideState.next.at >= board.at - 50);
 
   return (
-    <div className={`app${board ? ' has-board' : ''}${started ? ' riding' : ''}${started && (board || top) ? ' has-notice' : ''}${started && board ? (boardFirst ? ' board-only' : ' board-later') : ''}`}>
+    <div className="app">
       <div ref={box} className="map" />
 
       {!started && updater?.available && !updater.dismissed && (
@@ -1335,24 +1390,14 @@ export function App({ data }: { data: DataChoice }) {
           </div>
         )}
 
-      {/* 案内の部品の箱。縦画面は中身がそれぞれの位置に出る（箱は位置を持たない）。横画面は左の 1 列にまとめて、右を地図にする */}
-      <div className="hud">
-      <div className="status" aria-live="polite" hidden={!started && !loadError && !alertError && gps.state.kind !== 'denied'}>
-        <div className="speed-row" hidden={!started}>
-          <div className={`speed${over ? ' over' : ''}`} aria-label="速さ">
-            <span className="num">{speed === null || speed === undefined ? '--' : Math.round(speed)}</span>
-            <span className="unit">km/h</span>
-          </div>
-          {started && evaluation?.limitKmh != null && (
-            <div className="limit" aria-label={`制限速度 ${evaluation.limitKmh} キロ`}>
-              <LimitSign kmh={evaluation.limitKmh} />
-            </div>
-          )}
-        </div>
-        <div className={`pill gps-${gps.state.kind}`}>{gpsLabel(gps.state)}</div>
-        {started &&
-          policeOn &&
-          policeHits.slice(0, 1).map((h) => (
+      {/* 走行中の表示の格子（app.css の .hud）。上の帯（小さなお知らせ）・速さ・警告・案内のまとまり（緑の分岐の板と青の案内）を
+          別々の区画に置き、重ならないようにする。縦画面と横画面は区画の並びだけ変える（2026-12-11） */}
+      <div className={`hud${started ? ' riding' : ''}`}>
+        <div className="topbar" aria-live="polite" hidden={!started && !loadError && !alertError && gps.state.kind !== 'denied'}>
+          {/* 取締りの札は排気量などの札の上の行に出す */}
+          {started &&
+            policeOn &&
+            policeHits.slice(0, 1).map((h) => (
               <div key={h.i} className={`police-badge${h.item.t === '可搬' ? ' kahan' : ''}${h.inTime ? ' now' : ''}`}>
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <rect x="2" y="7" width="14" height="11" rx="2" fill="currentColor" />
@@ -1369,59 +1414,93 @@ export function App({ data }: { data: DataChoice }) {
                 </span>
               </div>
             ))}
-        {started && (
-          <button type="button" className="pill pill-btn" onClick={() => setPicking(true)}>
-            {CLASS_RULES[cls].label}
-          </button>
-        )}
-        {started && dest && (
-          <div className="pill route-pill">
-            {dest.label}
-            {plan && !guideState && <> まで {formatDistance(plan.meters)}</>}
-          </div>
-        )}
-        {started && dest && !plan && routeMsg && <div className="pill warn">{routeMsg}</div>}
-        {wakeMsg && <div className="pill warn">{wakeMsg}</div>}
-        {loadError && <div className="pill bad">{loadError}</div>}
-        {alertError && <div className="pill bad">{alertError}</div>}
-      </div>
-
-      {started && (board || top) && (
-        <div className={`tr-stack${top ? ' with-alert' : ''}`}>
-          {board && guideState && <HighwayBoard board={board} dist={Math.max(0, board.at - guideState.along)} />}
-          {top && (
-        <div className={`alert alert-${top.kind}`} role="alert">
-          <div className="alert-sign">
-            <AlertSign kind={top.kind} />
-          </div>
-          <div className="alert-text">
-            <div className="alert-label">{ALERT_TEXT[top.kind]}</div>
-            {top.dist > 0 && <div className="alert-dist">あと {Math.max(5, Math.round(top.dist / 5) * 5)} m</div>}
-          </div>
-        </div>
+          {started && policeOn && policeHits.length > 0 && <div className="topbar-break" aria-hidden="true" />}
+          <div className={`pill gps-${gps.state.kind}`}>{gpsLabel(gps.state)}</div>
+          {started && (
+            <button type="button" className="pill pill-btn" onClick={() => setPicking(true)}>
+              {CLASS_RULES[cls].label}
+            </button>
           )}
+          {started && dest && (
+            <div className="pill route-pill">
+              {dest.label}
+              {plan && !guideState && <> まで {formatDistance(plan.meters)}</>}
+            </div>
+          )}
+          {started && dest && !plan && routeMsg && <div className="pill warn">{routeMsg}</div>}
+          {wakeMsg && <div className="pill warn">{wakeMsg}</div>}
+          {loadError && <div className="pill bad">{loadError}</div>}
+          {alertError && <div className="pill bad">{alertError}</div>}
         </div>
-      )}
 
-      {started && dest && guideState && (
-        <GuidePanel state={guideState} rerouting={rerouting} cancelArmed={cancelArm} onCancel={cancelGuide} />
-      )}
+        {started && (
+          <div className="speed-row">
+            <div className={`speed${over ? ' over' : ''}`} aria-label="速さ">
+              <span className="num">{speed === null || speed === undefined ? '--' : Math.round(speed)}</span>
+              <span className="unit">km/h</span>
+            </div>
+            {evaluation?.limitKmh != null && (
+              <div className="limit" aria-label={`制限速度 ${evaluation.limitKmh} キロ`}>
+                <LimitSign kmh={evaluation.limitKmh} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {started && top && (
+          <div className={`alert alert-${top.kind}`} role="alert">
+            <div className="alert-sign">
+              <AlertSign kind={top.kind} />
+            </div>
+            <div className="alert-text">
+              <div className="alert-label">{ALERT_TEXT[top.kind]}</div>
+              {top.dist > 0 && <div className="alert-dist">あと {Math.max(5, Math.round(top.dist / 5) * 5)} m</div>}
+            </div>
+          </div>
+        )}
+
+        {/* 緑の分岐の板は格子の自分の区画に置く（縦画面は上、横画面は左の列の青の案内の上） */}
+        {board && guideState && <HighwayBoard board={board} dist={Math.max(0, board.at - guideState.along)} />}
+
+        {started && ((dest && guideState) || (!dest && !searching)) && (
+          <div className="guide-stack">
+            {dest && guideState && (
+              <GuidePanel state={guideState} rerouting={rerouting} cancelArmed={cancelArm} onCancel={cancelGuide} />
+            )}
+            {!dest && !searching && (
+              <button
+                type="button"
+                className="btn ride-dest"
+                onClick={() => {
+                  getRouter().catch(() => {});
+                  setSearching(true);
+                }}
+              >
+                目的地を探す
+              </button>
+            )}
+          </div>
+        )}
       </div>
-
-      {started && !dest && !searching && (
-        <button
-          type="button"
-          className="btn ride-dest"
-          onClick={() => {
-            getRouter().catch(() => {});
-            setSearching(true);
-          }}
-        >
-          目的地を探す
-        </button>
-      )}
 
       <div className="controls">
+        {/* 走行中: スピーカー（音声案内の入り切り）と設定。拡大・縮小と同じ列に固定（横画面は右上の隅に固定） */}
+          {started && (
+            <div className="top-controls">
+              <button
+                type="button"
+                className="btn"
+                aria-pressed={voiceOn}
+                aria-label={voiceOn ? '音声案内を切る' : '音声案内を入れる'}
+                onClick={() => toggleVoice(!voiceOn)}
+              >
+                <SpeakerIcon on={voiceOn} />
+              </button>
+              <button type="button" className="btn small-text" onClick={() => setPicking(true)}>
+                設定
+              </button>
+            </div>
+          )}
         <button type="button" className="btn" aria-label="拡大" onClick={() => zoomBy(1)}>
           ＋
         </button>

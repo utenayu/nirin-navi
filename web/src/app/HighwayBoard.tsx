@@ -1,4 +1,4 @@
-// 高速の分岐の案内板（緑の板 1 枚。画面の右上、一時停止の板と同じ所に出す）。中身は src/route/board.ts が作る。
+// 高速の分岐の案内板（緑の板 1 枚。案内のまとまり（.guide-stack）の中、青の案内の上に出す）。中身は src/route/board.ts が作る。
 import { boardDistance, type Board, type BoardSide } from '../route/board.ts';
 
 /** 上向きの矢印を angle 度（右が正）回したもの。分岐の角度は ±90 度までにまるめる */
@@ -24,7 +24,7 @@ export function HighwayBoard({ board, dist }: { board: Board; dist: number }) {
     <div className="hboard" role="status" aria-label={label}>
       <div className="hb-head">
         {board.num && <span className="hb-num">{board.num}</span>}
-        <span className="hb-title">{board.title || '分岐'}</span>
+        <span className="hb-title nw">{board.title || '分岐'}</span>
         <span className="hb-dist">{boardDistance(dist)}</span>
       </div>
       {board.branches.map((b, i) => (
@@ -39,11 +39,17 @@ export function HighwayBoard({ board, dist }: { board: Board; dist: number }) {
                     {r}
                   </span>
                 ))}
-                {b.exit ? <span className="hb-exit">出口</span> : b.road && <span className="hb-name">{b.road}</span>}
+                {b.exit ? <span className="hb-exit">出口</span> : b.road && <span className="hb-name nw">{b.road}</span>}
               </div>
             )}
             <div className="hb-dests">
-              {b.dests.length ? b.dests.join('・') : b.road || ''}
+              {/* 地名ごとに折り返さない（「足 / 助」と切れて読みにくかった）。区切りの「・」は前の地名の後ろに付ける */}
+              {(b.dests.length ? b.dests : b.road ? [b.road] : []).map((d, k, all) => (
+                <span key={k} className="nw">
+                  {d}
+                  {k < all.length - 1 ? '・' : ''}
+                </span>
+              ))}
               {b.auto && <span className="hb-auto">※</span>}
             </div>
           </div>
